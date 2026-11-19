@@ -645,6 +645,11 @@ private:
     std::condition_variable cvar;
 };
 
+struct rpc_alloc_size_cache {
+    std::mutex mutex;
+    std::unordered_map<uint64_t, size_t> sizes;
+};
+
 class rpc_dispatcher {
 public:
     rpc_dispatcher() {
@@ -696,6 +701,8 @@ public:
     void work();
 
     bool get_send_tensor_hash() const { return flags & RPC_DISPATCHER_FLAGS_SEND_TENSOR_HASH; }
+
+    rpc_alloc_size_cache q4_matmul_alloc_sizes;
 
     ~rpc_dispatcher();
 
@@ -1193,11 +1200,21 @@ static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_ty
         // the srcs must be part of the key: some backends reserve extra memory that scales with a src,
         // e.g. FLASH_ATTN_EXT with the KV length or TOP_K with nelements(src0)
         // ref: https://github.com/ggml-org/llama.cpp/issues/30794
-        const uint64_t key = op_layout_key(tensor);
+        const bool q4_matmul = tensor->op == GGML_OP_MUL_MAT && tensor->src[0]->type == GGML_TYPE_Q4_K && tensor->src[1]->type == GGML_TYPE_F32;
+        auto dispatcher = q4_matmul ? get_dispatcher(buft_ctx->endpoint) : nullptr;
+        if (q4_matmul && dispatcher == nullptr) {
+            return min_size;
+        }
+
+        // Metal Q4_K workspace sizes can change when the remote server is upgraded.
+        const uint64_t layout = op_layout_key(tensor);
+        const uint64_t key = q4_matmul ? fnv_hash((const uint8_t *) &buft_ctx->device, sizeof(buft_ctx->device), layout) : layout;
+        auto & mutex = q4_matmul ? dispatcher->q4_matmul_alloc_sizes.mutex : buft_ctx->alloc_size_mutex;
+        auto & cache = q4_matmul ? dispatcher->q4_matmul_alloc_sizes.sizes : buft_ctx->alloc_size_cache;
         {
-            std::lock_guard<std::mutex> lock(buft_ctx->alloc_size_mutex);
-            auto it = buft_ctx->alloc_size_cache.find(key);
-            if (it != buft_ctx->alloc_size_cache.end()) {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = cache.find(key);
+            if (it != cache.end()) {
                 LOG_DBG3("[%s] cache hit: %s -> %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
                          rpc_log_format_size(it->second).c_str());
                 return std::max<size_t>(it->second, min_size);
@@ -1214,15 +1231,17 @@ static size_t ggml_backend_rpc_buffer_type_get_alloc_size(ggml_backend_buffer_ty
         }
 
         LOG_DBG2("[%s] cache miss: %s, querying server\n", __func__, rpc_log_format_tensor(tensor).c_str());
-        auto dispatcher = get_dispatcher(buft_ctx->endpoint);
         if (dispatcher == nullptr) {
-            return min_size;
+            dispatcher = get_dispatcher(buft_ctx->endpoint);
+            if (dispatcher == nullptr) {
+                return min_size;
+            }
         }
         const auto response = dispatcher->call<RPC_CMD_GET_ALLOC_SIZE>(request);
 
         {
-            std::lock_guard<std::mutex> lock(buft_ctx->alloc_size_mutex);
-            buft_ctx->alloc_size_cache[key] = response.alloc_size;
+            std::lock_guard<std::mutex> lock(mutex);
+            cache[key] = response.alloc_size;
         }
 
         LOG_DBG2("[%s] %s -> alloc_size: %s\n", __func__, rpc_log_format_tensor(tensor).c_str(),
@@ -1311,12 +1330,20 @@ static void add_tensor(ggml_tensor * tensor, const ggml_cgraph * cgraph, const r
 }
 
 // | rpc_msg_graph_compute_req | nodes (n_nodes * uint64_t) | n_tensors (uint32_t) | tensors (n_tensors * rpc_tensor) |
-static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher) {
+static rpc_writer serialize_graph(uint32_t device, const ggml_cgraph * cgraph, const rpc_dispatcher * dispatcher, bool supports_op = false) {
     const uint32_t n_nodes = cgraph->n_nodes;
     std::vector<rpc_tensor> tensors;
     std::unordered_set<ggml_tensor*> visited;
     for (uint32_t i = 0; i < n_nodes; i++) {
         add_tensor(cgraph->nodes[i], cgraph, dispatcher, tensors, visited);
+    }
+    if (supports_op) {
+        // HC_ROUTE_2 stays local. Older servers cannot deserialize that opcode.
+        for (auto & tensor : tensors) {
+            if (tensor.op == GGML_OP_HC_ROUTE_2) {
+                tensor.op = GGML_OP_NONE;
+            }
+        }
     }
     const uint32_t n_tensors = tensors.size();
     rpc_writer writer(sizeof(rpc_msg_graph_compute_req) + n_nodes*sizeof(uint64_t) + sizeof(n_tensors) + n_tensors*sizeof(rpc_tensor));
@@ -2919,18 +2946,21 @@ static void ggml_backend_rpc_device_supports_op_prefetch(ggml_backend_dev_t dev,
         return;
     }
 
-    rpc_writer writer = serialize_graph(ctx->device, graph, dispatcher.get());
+    rpc_writer writer = serialize_graph(ctx->device, graph, dispatcher.get(), true);
     std::vector<uint8_t> response(graph->n_nodes);
     dispatcher->send(RPC_CMD_SUPPORTS_OP, writer.data(), writer.size(), nullptr, 0, response.data(), response.size());
 
     std::lock_guard<std::mutex> lock(ctx->supports_op_mutex);
     for (int i = 0; i < graph->n_nodes; i++) {
-        ctx->supports_op_cache[keys[i]] = response[i] != 0;
+        ctx->supports_op_cache[keys[i]] = graph->nodes[i]->op != GGML_OP_HC_ROUTE_2 && response[i] != 0;
     }
 }
 
 // cached answer if the layout was seen, else ask the server about this op
 static bool ggml_backend_rpc_device_supports_op(ggml_backend_dev_t dev, const struct ggml_tensor * op) {
+    if (op->op == GGML_OP_HC_ROUTE_2) {
+        return false;
+    }
     ggml_backend_rpc_device_context * ctx = (ggml_backend_rpc_device_context *)dev->context;
     const uint64_t key = op_layout_key(op);
     {
