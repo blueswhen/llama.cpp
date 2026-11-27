@@ -3643,11 +3643,10 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
     // add on pooling layer
     llm->build_pooling(cls, cls_b, cls_out, cls_out_b, cls_norm);
 
-    // add the LM head (if the context outputs logits)
-    llm->build_logits();
-
-    // add backend sampling layers (if any)
-    llm->build_sampling();
+    if (!llm->try_q6_greedy_head(params.gtype)) {
+        llm->build_logits();
+        llm->build_sampling();
+    }
 
     // if the gguf model was converted with --sentence-transformers-dense-modules
     // there will be two additional dense projection layers

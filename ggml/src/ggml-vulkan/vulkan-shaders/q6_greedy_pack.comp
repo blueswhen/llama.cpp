@@ -1,0 +1,38 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_KHR_shader_subgroup_basic : require
+
+layout(local_size_x=128) in;
+layout(binding=0) writeonly buffer High { uint high[]; };
+layout(binding=1) readonly buffer Data { uint16_t raw[]; };
+uint byte_at(uint base, uint index) {
+    return (uint(raw[base + index / 2]) >> (8 * (index & 1u))) & 255u;
+}
+void main() {
+    uint block = (gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x) * 4 + gl_SubgroupID;
+    if (block >= 248320 * 16) {
+        return;
+    }
+    uint lane = gl_SubgroupInvocationID;
+    uint base = block * 105;
+    uint hi = 0;
+    for (uint i = 0; i < 8; ++i) {
+        uint col = lane*8 + i;
+        uint part = col / 128;
+        uint quad = (col / 32) & 3u;
+        uint ql = byte_at(base, part * 64 + (quad & 1u) * 32 + (col & 31u));
+        uint qh = byte_at(base, 128 + part * 32 + (col & 31u));
+        uint code = ((ql >> (4*(quad/2))) & 15u) | (((qh >> (2*quad)) & 3u) << 4);
+        hi |= (code >> 2) << (i*4);
+    }
+    high[block * 37 + lane] = hi;
+    if (lane < 4) {
+        uint a = uint(raw[base + 96 + lane*2]);
+        uint b = uint(raw[base + 97 + lane*2]);
+        high[block * 37 + 32 + lane] = a | (b << 16);
+    }
+    if (lane == 4) {
+        high[block * 37 + 36] = uint(raw[base + 104]);
+    }
+}

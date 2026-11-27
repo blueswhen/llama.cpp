@@ -4756,6 +4756,113 @@ void llm_graph_context::build_h_nextn_dev() const {
     res->add_input(std::move(inp));
 }
 
+bool llm_graph_context::try_q6_greedy_head(llm_graph_type gtype) const {
+    auto * logits = res->t_logits;
+    if (gtype != LLM_GRAPH_TYPE_DEFAULT || model.arch != LLM_ARCH_SENSENOVA_LOOP ||
+            cparams.embeddings || cparams.embeddings_nextn || !loras->empty() ||
+            samplers.size() != 1 || cparams.n_outputs_max_per_seq != 1 ||
+            ubatch.n_tokens != 1 || !ubatch.n_seq_id || !ubatch.seq_id || !ubatch.output ||
+            ubatch.n_seq_id[0] != 1 || !ubatch.output[0] ||
+            !logits || logits->op != GGML_OP_MUL_MAT || logits->ne[0] != 248320 || ggml_nrows(logits) != 1) {
+        return false;
+    }
+
+    auto * w = logits->src[0];
+    auto * x = logits->src[1];
+    if (!w || w->type != GGML_TYPE_Q6_K || w->ne[0] != 4096 || w->ne[1] != 248320 || !w->buffer ||
+            !x || x->type != GGML_TYPE_F32 || x->ne[0] != 4096 || ggml_nrows(x) != 1 ||
+            !ggml_is_contiguous(w) || !ggml_is_contiguous(x)) {
+        return false;
+    }
+
+    const auto it = samplers.find(ubatch.seq_id[0][0]);
+    if (it == samplers.end()) {
+        return false;
+    }
+    auto * sampler = it->second;
+    if (llama_sampler_chain_n(sampler) != 3) {
+        return false;
+    }
+    const char * names[] = {"logit-bias", "temp-ext", "greedy"};
+    for (int i = 0; i < 3; ++i) {
+        const char * name = llama_sampler_name(llama_sampler_chain_get(sampler, i));
+        if (*name == '+') {
+            ++name;
+        }
+        if (std::strcmp(name, names[i]) != 0) {
+            return false;
+        }
+    }
+
+    auto * fused = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, 2);
+    fused->op = GGML_OP_CUSTOM;
+    fused->op_params[0] = 0x51364752;
+    fused->src[0] = w;
+    fused->src[1] = x;
+    auto * dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+    auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    if (!reg || std::strcmp(ggml_backend_reg_name(reg), "Vulkan") != 0 || !ggml_backend_dev_supports_op(dev, fused)) {
+        return false;
+    }
+
+    // Leave room for the packed weights and scratch buffers.
+    size_t free_mem, total_mem;
+    ggml_backend_dev_memory(dev, &free_mem, &total_mem);
+    if (free_mem < ggml_nbytes(w)) {
+        return false;
+    }
+
+    if (sampler->iface->backend_reset) {
+        sampler->iface->backend_reset(sampler);
+    }
+    llama_sampler_data sampled{logits, nullptr, nullptr, nullptr};
+    sampler->iface->backend_apply(sampler, ctx0, gf, &sampled);
+    auto * maximum = sampled.candidates;
+    if (!maximum || maximum->op != GGML_OP_ARGMAX || !sampled.sampled || sampled.probs ||
+            !sampled.logits || sampled.logits->op != GGML_OP_GET_ROWS || sampled.logits->src[1] != maximum) {
+        return false;
+    }
+
+    auto root = [](ggml_tensor * tensor) {
+        while (tensor && (tensor->op == GGML_OP_RESHAPE || tensor->op == GGML_OP_VIEW)) {
+            tensor = tensor->src[0];
+        }
+        return tensor;
+    };
+    auto * projected = root(maximum->src[0]);
+    if (!projected || projected->op != GGML_OP_ADD || root(projected->src[0]) != logits) {
+        return false;
+    }
+    auto * set_rows = root(projected->src[1]);
+    if (!set_rows || set_rows->op != GGML_OP_SET_ROWS || !set_rows->src[0] || !set_rows->src[1] ||
+            ggml_nelements(set_rows) != 248320) {
+        return false;
+    }
+
+    auto * zeros = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, 1, 248320);
+    zeros = ggml_fill_inplace(ctx0, zeros, 0);
+    auto * adjusted = ggml_set_rows(ctx0, zeros, set_rows->src[0], set_rows->src[1]);
+    fused->src[2] = ggml_reshape_1d(ctx0, adjusted, 248320);
+    ggml_set_name(fused, "q6_greedy_head");
+
+    auto * token = ggml_cast(ctx0, ggml_view_1d(ctx0, fused, 1, 0), GGML_TYPE_I32);
+    auto * score = ggml_view_1d(ctx0, fused, 1, sizeof(float));
+    ggml_set_name(token, "greedy_sampled_token");
+    ggml_set_name(score, "greedy_sampled_logit");
+    ggml_build_forward_expand(gf, token);
+    ggml_build_forward_expand(gf, score);
+
+    res->add_input(std::make_unique<llm_graph_input_sampling>(samplers));
+    res->t_sampled = {token};
+    res->t_sampled_probs = {nullptr};
+    res->t_sampled_logits = {score};
+    res->t_candidates = {token};
+    res->t_sampling_all = {token, score};
+    res->t_logits = nullptr;
+    LLAMA_LOG_INFO("%s: using the sparse Q6_K Vulkan greedy head\n", __func__);
+    return true;
+}
+
 void llm_graph_context::build_sampling() const {
     if (samplers.empty() || !res->t_logits) {
         return;

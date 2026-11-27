@@ -1,0 +1,139 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+
+#define FLOAT_TYPE float
+#define FLOAT_TYPEV4 vec4
+#define ACC_TYPE float
+#define D_TYPE float
+#define D_TYPEV4 vec4
+
+#include "types.glsl"
+#include "flash_attn_base.glsl"
+#include "flash_attn_dequant.glsl"
+
+layout (binding = 0) readonly buffer Q { vec4 data_q[]; };
+layout (binding = 3) readonly buffer M { float16_t data_m[]; };
+
+const uint key_lanes = 8;
+const uint head_vecs = 64;
+const uint output_groups = WorkGroupSize / head_vecs;
+
+shared vec4 q_tile[4][head_vecs];
+shared vec4 scores[Bc];
+shared vec4 subgroup_maxima[WorkGroupSize / SubGroupSize];
+shared vec4 subgroup_sums[WorkGroupSize / SubGroupSize];
+shared vec4 output_tile[output_groups][4][head_vecs];
+
+void main() {
+    init_indices();
+
+    uint tid = gl_SubgroupID * gl_SubgroupSize + gl_SubgroupInvocationID;
+    uint lane = tid % key_lanes;
+    uint first_key = split_k_index * p.split_kv;
+    uint k_base = (ik2 * p.nb12 + ik3 * p.nb13) / FaBlockBytesK;
+    uint v_base = (iv2 * p.nb22 + iv3 * p.nb23) / FaBlockBytesV;
+    uint q_base = (iq2 * p.nb02 + iq3 * p.nb03) / 16;
+    uint m_base = (iq3 % p.nem3) * p.nem2 * p.nem1 * KV;
+
+    for (uint idx = tid; idx < 4 * head_vecs; idx += WorkGroupSize) {
+        uint h = idx / head_vecs;
+        uint d = idx % head_vecs;
+        q_tile[h][d] = p.scale * data_q[q_base + h * (p.nb02 / 16) + d];
+    }
+    barrier();
+
+    for (uint idx = tid / key_lanes; idx < Bc; idx += WorkGroupSize / key_lanes) {
+        uint key = first_key + idx;
+        float bias = key < KV ? float(data_m[m_base + key]) : -1.0 / 0.0;
+        vec4 dot_qk = vec4(0.0);
+        if (!isinf(bias)) {
+            [[unroll]] for (uint i = 0; i < head_vecs / key_lanes; ++i) {
+                uint d = i * key_lanes + lane;
+                vec4 k = dequantize4(key * k_stride + d / 8, 4 * (d % 8), k_base, BINDING_IDX_K);
+                [[unroll]] for (uint h = 0; h < 4; ++h) {
+                    dot_qk[h] += dot(q_tile[h][d], k);
+                }
+            }
+        }
+
+        // Each set of eight subgroup lanes handles one key.
+        [[unroll]] for (uint stride = key_lanes / 2; stride > 0; stride /= 2) {
+            dot_qk += subgroupShuffle(dot_qk, gl_SubgroupInvocationID ^ stride);
+        }
+        if (lane == 0) {
+            scores[idx] = dot_qk + bias;
+        }
+    }
+    barrier();
+
+    vec4 max_score = vec4(NEG_FLT_MAX_OVER_2);
+    for (uint idx = tid; idx < Bc; idx += WorkGroupSize) {
+        max_score = max(max_score, scores[idx]);
+    }
+    max_score = subgroupMax(max_score);
+    if (gl_SubgroupInvocationID == 0) {
+        subgroup_maxima[gl_SubgroupID] = max_score;
+    }
+    barrier();
+    [[unroll]] for (uint sg = 0; sg < WorkGroupSize / SubGroupSize; ++sg) {
+        max_score = max(max_score, subgroup_maxima[sg]);
+    }
+
+    vec4 mass = vec4(0.0);
+    for (uint idx = tid; idx < Bc; idx += WorkGroupSize) {
+        scores[idx] = exp(scores[idx] - max_score);
+        mass += scores[idx];
+    }
+    mass = subgroupAdd(mass);
+    if (gl_SubgroupInvocationID == 0) {
+        subgroup_sums[gl_SubgroupID] = mass;
+    }
+    barrier();
+
+    uint output_group = tid / head_vecs;
+    uint d = tid % head_vecs;
+    vec4 accum[4] = { vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0) };
+    for (uint idx = output_group; idx < Bc; idx += output_groups) {
+        uint key = first_key + idx;
+        vec4 p_val = scores[idx];
+        if (key < KV && any(greaterThan(p_val, vec4(0.0)))) {
+            vec4 v = dequantize4(key * v_stride + d / 8, 4 * (d % 8), v_base, BINDING_IDX_V);
+            [[unroll]] for (uint h = 0; h < 4; ++h) {
+                accum[h] = fma(v, vec4(p_val[h]), accum[h]);
+            }
+        }
+    }
+    [[unroll]] for (uint h = 0; h < 4; ++h) {
+        output_tile[output_group][h][d] = accum[h];
+    }
+    barrier();
+
+    uint out_base = HSV * p.ne1 * (split_k_index + p.k_num * (p.ne2 * iq3)) / 4;
+    for (uint idx = tid; idx < 4 * head_vecs; idx += WorkGroupSize) {
+        uint h = idx / head_vecs;
+        uint od = idx % head_vecs;
+        vec4 o = vec4(0.0);
+        [[unroll]] for (uint group = 0; group < output_groups; ++group) {
+            o += output_tile[group][h][od];
+        }
+        data_ov4[out_base + (iq2 + h) * head_vecs + od] = o;
+    }
+    if (tid == 0) {
+        vec4 total_mass = vec4(0.0);
+        [[unroll]] for (uint sg = 0; sg < WorkGroupSize / SubGroupSize; ++sg) {
+            total_mass += subgroup_sums[sg];
+        }
+        uint lm_base = HSV * p.ne1 * p.ne2 * p.ne3 * p.k_num +
+                       p.ne1 * 2 * (split_k_index + p.k_num * (p.ne2 * iq3));
+        [[unroll]] for (uint h = 0; h < 4; ++h) {
+            data_o[lm_base + iq2 + h] = total_mass[h];
+            data_o[lm_base + p.ne1 + iq2 + h] = max_score[h];
+        }
+    }
+}

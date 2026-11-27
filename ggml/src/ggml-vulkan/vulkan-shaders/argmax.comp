@@ -13,11 +13,70 @@ layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+layout (constant_id = 1) const uint stage = 0;
+layout (constant_id = 2) const uint base_block_size = 32;
+
+struct argmax_partial {
+    float value;
+    uint index;
+};
+
+layout (binding = 0) readonly buffer InputPartials { argmax_partial partial_in[]; };
+layout (binding = 1) writeonly buffer OutputPartials { argmax_partial partial_out[]; };
 
 shared FLOAT_TYPE tmpmax[BLOCK_SIZE];
 shared uint tmp[BLOCK_SIZE];
 
+bool argmax_better(float candidate, uint index, float best, uint best_index) {
+    // The original reduction visits lanes in bit-reversed order.
+    uint lane = index % base_block_size;
+    uint best_lane = best_index % base_block_size;
+    return candidate > best || (candidate == best &&
+        (bitfieldReverse(lane) < bitfieldReverse(best_lane) || (lane == best_lane && index < best_index)));
+}
+
+void argmax_tiled() {
+    const uint lane = gl_LocalInvocationID.x;
+    const uint first = stage == 1 ? gl_WorkGroupID.x * p.KY : 0;
+    const uint end = stage == 1 ? min(first + p.KY, p.KX) : p.KX;
+    uint best_index = first;
+    float best_value = -1.0 / 0.0;
+
+    for (uint i = first + lane; i < end; i += BLOCK_SIZE) {
+        float value = stage == 1 ? float(data_a[i]) : partial_in[i].value;
+        uint index = stage == 1 ? i : partial_in[i].index;
+        if (argmax_better(value, index, best_value, best_index)) {
+            best_value = value;
+            best_index = index;
+        }
+    }
+
+    tmp[lane] = best_index;
+    tmpmax[lane] = best_value;
+    barrier();
+    [[unroll]] for (uint stride = BLOCK_SIZE / 2; stride > 0; stride >>= 1) {
+        if (lane < stride && argmax_better(tmpmax[lane + stride], tmp[lane + stride], tmpmax[lane], tmp[lane])) {
+            tmpmax[lane] = tmpmax[lane + stride];
+            tmp[lane] = tmp[lane + stride];
+        }
+        barrier();
+    }
+
+    if (lane == 0) {
+        if (stage == 1) {
+            partial_out[gl_WorkGroupID.x] = argmax_partial(tmpmax[0], tmp[0]);
+        } else {
+            data_d[0] = D_TYPE(tmp[0]);
+        }
+    }
+}
+
 void main() {
+    if (stage != 0) {
+        argmax_tiled();
+        return;
+    }
+
     const uint row = gl_WorkGroupID.z * 262144 + gl_WorkGroupID.y * 512 + gl_WorkGroupID.x;
     const uint col = gl_LocalInvocationID.x;
 

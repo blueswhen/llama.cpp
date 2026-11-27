@@ -51,7 +51,7 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
 }
 
 static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
-                                       void *import_ptr = nullptr) {
+                                       void *import_ptr = nullptr, vk::BufferUsageFlags extra_usage = {}) {
     VK_LOG_DEBUG("ggml_vk_create_buffer(" << device->name << ", " << size << ", " << to_string(req_flags_list.begin()[0]) << ", " << to_string(req_flags_list.begin()[req_flags_list.size()-1]) << ")");
     if (size > device->max_buffer_size) {
         throw vk::OutOfDeviceMemoryError("Requested buffer size exceeds device buffer size limit");
@@ -65,6 +65,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
     }
 
     vk::BufferUsageFlags usage_flags = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc | vk::BufferUsageFlagBits::eTransferDst;
+    usage_flags |= extra_usage;
     vk::MemoryAllocateFlags mem_flags {};
     if (device->buffer_device_address) {
         usage_flags |= vk::BufferUsageFlagBits::eShaderDeviceAddress;
@@ -215,6 +216,11 @@ vk_buffer ggml_vk_create_buffer_check(vk_device& device, size_t size, vk::Memory
         std::cerr << "ggml_vulkan: " << e.what() << std::endl;
         throw e;
     }
+}
+
+vk_buffer ggml_vk_create_indirect_buffer(vk_device& device, size_t size) {
+    return ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eDeviceLocal}, nullptr,
+                                 vk::BufferUsageFlagBits::eIndirectBuffer);
 }
 
 vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {

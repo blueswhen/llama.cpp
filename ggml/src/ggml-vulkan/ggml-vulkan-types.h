@@ -779,6 +779,7 @@ struct vk_device_struct {
     bool subgroup_clustered;
     bool subgroup_vote;
     bool multi_add;
+    bool shader_int8;
     bool shader_int64;
     bool buffer_device_address;
     bool vulkan_memory_model;
@@ -882,6 +883,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_matmul_stream_k_fixup;
     vk_pipeline pipeline_mul_mat_scale_f32;
     vk_pipeline pipeline_quantize_q8_1_x4;
+    std::array<vk_pipeline, 11> pipeline_greedy_head;
 
     vk_pipeline pipeline_dequant[GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_transpose[GGML_TYPE_COUNT]; // fused dequant+transpose for FA quant-KV
@@ -1018,6 +1020,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_cumsum_multipass1_f32;
     vk_pipeline pipeline_cumsum_multipass2_f32;
     vk_pipeline pipeline_argmax_f32;
+    vk_pipeline pipeline_argmax_f32_partial;
+    vk_pipeline pipeline_argmax_f32_merge;
     vk_pipeline pipeline_count_equal_i32;
     vk_pipeline pipeline_dsv4_hc_comb_f32;
     vk_pipeline pipeline_dsv4_hc_pre_f32;
@@ -1353,6 +1357,10 @@ class vk_perf_logger {
 };
 
 struct ggml_backend_vk_context {
+    std::array<vk_buffer, 8> greedy_head_buffers;
+    vk_buffer greedy_head_source;
+    vk_buffer greedy_head_q8;
+    size_t greedy_head_offset = 0;
     std::string name;
 
     vk_device device;

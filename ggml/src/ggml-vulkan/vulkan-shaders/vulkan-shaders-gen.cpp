@@ -778,6 +778,9 @@ void process_shaders() {
         }
     }
 
+    string_to_spv("flash_attn_quant_decode", "flash_attn_quant_decode.comp",
+                  {{"DATA_A_IQ4_NL", "1"}}, false, false, false, false);
+
     const std::map<std::string, std::string> fa_bf16_dict = {
         {"FLOAT_TYPE",   "bfloat16_t"},
         {"FLOAT_TYPEV2", "bf16vec2"},
@@ -993,6 +996,11 @@ void process_shaders() {
     string_to_spv("fa_sparse_compact", "flash_attn_sparse_compact.comp", {});
     string_to_spv("fa_sparse_compact_subgroup", "flash_attn_sparse_compact.comp", {{"USE_SUBGROUPS", "1"}});
     string_to_spv("fa_kv_rows_copy", "flash_attn_kv_rows_copy.comp", {});
+
+    string_to_spv("q6_greedy_pack", "q6_greedy_pack.comp", {});
+    for (int mode : {0, 1, 2, 3, 4, 5, 6, 8, 10, 11}) {
+        string_to_spv("q6_greedy_" + std::to_string(mode), "q6_greedy_head.comp", {{"MODE", std::to_string(mode)}});
+    }
 
     string_to_spv("quantize_q8_1", "quantize_q8_1.comp", {});
     string_to_spv("quantize_q8_1_subgroup", "quantize_q8_1.comp", {{"USE_SUBGROUPS", "1"}});

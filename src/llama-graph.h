@@ -1606,6 +1606,7 @@ struct llm_graph_context {
     //
 
     void build_sampling() const;
+    bool try_q6_greedy_head(llm_graph_type gtype) const;
 
     // write enabled layer inputs into layer_inp_dev at their batch rows
     void build_layer_inp_dev() const;

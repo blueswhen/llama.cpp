@@ -1,0 +1,213 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 128) in;
+const uint Rows = 248320;
+const uint Blocks = 16;
+const uint HighWords = 32;
+const float HalfRange = 1.5;
+const uint Partial = (Rows + 1023) / 1024;
+layout(binding = 0) readonly buffer High { uint high[]; };
+layout(binding = 1) readonly buffer Weight { uint16_t weight[]; };
+layout(binding = 2) readonly buffer Bias { float bias[]; };
+layout(binding = 3) buffer FeatureNorm { float norm[]; };
+layout(binding = 4) buffer Bounds { vec2 bounds[]; };
+struct Pair { float logit; uint row; };
+layout(binding = 5) buffer Work { Pair work[]; };
+layout(binding = 6) buffer Status {
+    float threshold;
+    uint count;
+    uint best_row;
+    float best_logit;
+    uint grid_x;
+    uint grid_y;
+    uint grid_z;
+} status;
+layout(binding = 7) buffer Indices { uint candidates[]; };
+layout(binding = 8) buffer Scores { float scores[]; };
+layout(binding = 9) buffer Q8Input { vec4 y[]; };
+layout(binding = 10) readonly buffer Q8Raw { uint q8[]; };
+layout(binding = 11) writeonly buffer Result { float result[]; };
+
+shared Pair tile[4];
+const float minus_inf = -1.0 / 0.0;
+
+vec4 nibble4(uint word) {
+    return vec4(uvec4(word, word >> 4, word >> 8, word >> 12) & 15u);
+}
+
+vec4 read_q6(uint ql, uint qh, uint quadrant) {
+    uint lo = (ql >> (4u * (quadrant / 2u))) & 0x0f0f0f0fu;
+    uint hi = (qh >> (2u * quadrant)) & 0x03030303u;
+    uint code = lo | (hi << 4);
+    return vec4(uvec4(code, code >> 8, code >> 16, code >> 24) & 63u) - 32.0;
+}
+
+uint read16x2(uint addr) {
+    return uint(weight[addr]) | (uint(weight[addr + 1]) << 16);
+}
+
+Pair better(Pair a, Pair b) {
+    if (b.logit > a.logit || (b.logit == a.logit && b.row < a.row)) {
+        return b;
+    }
+    return a;
+}
+
+Pair arg_reduce(Pair value) {
+    float peak = subgroupMax(value.logit);
+    uint winner = subgroupMin(value.logit == peak ? value.row : 0xffffffffu);
+    if (subgroupElect()) {
+        tile[gl_SubgroupID] = Pair(peak, winner);
+    }
+    barrier();
+    return better(better(tile[0], tile[1]), better(tile[2], tile[3]));
+}
+
+vec2 project(uint row, uint lane, bool exact) {
+    float sum = 0.0;
+    float error_norm = 0.0;
+    for (uint block = 0; block < Blocks; ++block) {
+        vec4 a, b;
+        float scale;
+        uint packed_index = row * Blocks + block;
+        if (exact) {
+            uint raw = packed_index * 105;
+            uint quadrant = (lane / 4) & 3u;
+            uint half_block = lane / 16;
+            uint pair_offset = 4 * (lane & 3u);
+            uint low_offset = raw + half_block * 32 + (quadrant & 1u) * 16 + pair_offset;
+            uint high_offset = raw + 64 + half_block * 16 + pair_offset;
+            a = read_q6(read16x2(low_offset), read16x2(high_offset), quadrant);
+            b = read_q6(read16x2(low_offset + 2), read16x2(high_offset + 2), quadrant);
+            int scales = int(weight[raw + 96 + lane / 4]);
+            int local_scale = bitfieldExtract(scales, int(((lane / 2) & 1u) * 8), 8);
+            scale = unpackHalf2x16(uint(weight[raw + 104])).x * float(local_scale);
+        } else {
+            uint at = packed_index * 37;
+            uint packed = high[at + lane];
+            int scales = int(high[at + 32 + lane / 8]);
+            int local_scale = bitfieldExtract(scales, int(((lane / 2) & 3u) * 8), 8);
+            scale = unpackHalf2x16(high[at + 36]).x * float(local_scale);
+            a = 4.0 * nibble4(packed) - 30.5;
+            b = 4.0 * nibble4(packed >> 16) - 30.5;
+            error_norm = fma(0.5 * abs(scale), norm[block * 16 + lane / 2], error_norm);
+        }
+        uint x_index = block * 64 + lane * 2;
+        sum = fma(scale, dot(a, y[x_index]) + dot(b, y[x_index + 1]), sum);
+    }
+    return vec2(subgroupAdd(sum), subgroupAdd(error_norm));
+}
+
+void main() {
+    uint local = gl_LocalInvocationID.x;
+    uint global_idx = gl_GlobalInvocationID.x;
+#if MODE == 0
+    if (global_idx < Blocks * 8) {
+        uint base = 8 * global_idx;
+        uint qoffset = 36 * (global_idx / 4);
+        uint inner = global_idx % 4;
+        float d = unpackHalf2x16(q8[qoffset + inner]).x;
+        vec4 sums[2] = {vec4(0), vec4(0)};
+        for (uint i = 0; i < 8; ++i) {
+            int quants = int(q8[qoffset + 4 + inner * 8 + i]);
+            vec4 v = d * vec4(bitfieldExtract(quants, 0, 8), bitfieldExtract(quants, 8, 8),
+                              bitfieldExtract(quants, 16, 8), bitfieldExtract(quants, 24, 8));
+            y[base + i] = v;
+            sums[i / 4] += abs(v);
+        }
+        norm[2 * global_idx] = dot(sums[0], vec4(1));
+        norm[2 * global_idx + 1] = dot(sums[1], vec4(1));
+    }
+#elif MODE == 1
+    uint row = gl_WorkGroupID.x * 4 + gl_SubgroupID;
+    vec2 coarse = project(row, gl_SubgroupInvocationID, false);
+    if (subgroupElect()) {
+        float adjustment = bias[row];
+        float padding = coarse.y * (HalfRange + 0.065) + 0.0001 + abs(adjustment) * 1e-6;
+        float center = coarse.x + adjustment;
+        bounds[row] = isinf(adjustment) ? vec2(adjustment) : vec2(center - padding, center + padding);
+    }
+#elif MODE == 2
+    uint base = gl_WorkGroupID.x * 1024 + local;
+    Pair best = Pair(minus_inf, 0xffffffffu);
+    for (uint i = 0; i < 8; ++i) {
+        uint row = base + i * 128;
+        if (row < Rows) {
+            vec2 interval = bounds[row];
+            best = better(best, Pair(0.5 * (interval.x + interval.y), row));
+        }
+    }
+    best = arg_reduce(best);
+    if (local == 0) {
+        work[gl_WorkGroupID.x] = best;
+    }
+#elif MODE == 3
+    Pair best = Pair(minus_inf, 0xffffffffu);
+    for (uint i = local; i < Partial; i += 128) {
+        best = better(best, work[i]);
+    }
+    best = arg_reduce(best);
+    if (local == 0) {
+        status.best_row = best.row;
+        status.count = 0;
+    }
+#elif MODE == 4
+    if (global_idx < Rows && bounds[global_idx].y >= status.threshold) {
+        uint index = atomicAdd(status.count, 1);
+        candidates[index] = global_idx;
+    }
+#elif MODE == 5
+    if (local == 0) {
+        status.grid_x = (status.count + 3) / 4;
+        status.grid_y = 1;
+        status.grid_z = 1;
+    }
+#elif MODE == 6
+    uint idx = gl_WorkGroupID.x * 4 + gl_SubgroupID;
+    if (idx >= status.count) {
+        return;
+    }
+    uint row = candidates[idx];
+    vec2 exact = project(row, gl_SubgroupInvocationID, true);
+    if (subgroupElect()) {
+        scores[idx] = exact.x + bias[row];
+    }
+#elif MODE == 8
+    uint base = gl_WorkGroupID.x * 1024 + local;
+    Pair best = Pair(minus_inf, 0xffffffffu);
+    for (uint i = 0; i < 8; ++i) {
+        uint j = base + i * 128;
+        if (j < status.count) {
+            best = better(best, Pair(scores[j], candidates[j]));
+        }
+    }
+    best = arg_reduce(best);
+    if (local == 0) {
+        work[gl_WorkGroupID.x] = best;
+    }
+#elif MODE == 10
+    Pair best = Pair(minus_inf, 0xffffffffu);
+    for (uint i = local; i < Partial; i += 128) {
+        best = better(best, work[i]);
+    }
+    best = arg_reduce(best);
+    if (local == 0) {
+        status.best_row = best.row;
+        status.best_logit = best.logit;
+        result[0] = float(best.row);
+        result[1] = best.logit;
+    }
+#elif MODE == 11
+    if (gl_SubgroupID == 0) {
+        vec2 exact = project(status.best_row, gl_SubgroupInvocationID, true);
+        if (subgroupElect()) {
+            float incumbent = exact.x + bias[status.best_row];
+            status.threshold = isinf(incumbent) ? incumbent : incumbent - (abs(incumbent) * 0.00001 + 0.0001);
+        }
+    }
+#endif
+}
