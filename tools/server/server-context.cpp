@@ -69,14 +69,41 @@ static common_speculative_output_limits server_output_limits(const common_params
     return result;
 }
 
+// a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
+static std::vector<llama_token> server_accept_replay(
+        common_sampler * smpl,
+        llama_context * ctx,
+        const std::vector<int32_t> & idxs,
+        const llama_tokens & draft) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1);
+
+    std::vector<llama_token> result;
+    result.reserve(idxs.size());
+
+    for (size_t i = 0; i < draft.size(); ++i) {
+        // the token is discarded - the call is what advances the sampler over this position
+        common_sampler_sample(smpl, ctx, idxs[i]);
+        common_sampler_accept(smpl, draft[i], true);
+        result.push_back(draft[i]);
+    }
+
+    const llama_token id = common_sampler_sample(smpl, ctx, idxs[draft.size()]);
+    common_sampler_accept(smpl, id, true);
+    result.push_back(id);
+
+    return result;
+}
+
 // synthetic draft verification for benchmarking - accept draft tokens at random instead of by match with the target
+// on replay the draft was already accepted before a context checkpoint restore, so repeat the same decisions
 static std::vector<llama_token> server_sample_and_accept_synth(
         common_sampler * smpl,
         llama_context * ctx,
         const std::vector<int32_t> & idxs,
         const llama_tokens & draft,
         const std::vector<double> & synth_probs,
-        std::mt19937 & rng) {
+        std::mt19937 & rng,
+        bool is_replay) {
     GGML_ASSERT(idxs.size() == draft.size() + 1);
     GGML_ASSERT(synth_probs.size() >= draft.size());
 
@@ -87,11 +114,14 @@ static std::vector<llama_token> server_sample_and_accept_synth(
     std::uniform_real_distribution<double> dist(0.0, 1.0);
     for (size_t i = 0; i < draft.size(); ++i) {
         const llama_token id = common_sampler_sample(smpl, ctx, idxs[i]);
-        const bool accept = dist(rng) < synth_probs[i];
+        const bool accept = is_replay || dist(rng) < synth_probs[i];
         // do not accept a drafted EOG token - it would end the generation early
-        if (accept && !llama_vocab_is_eog(vocab, draft[i])) {
+        // on replay the last token is from the target and can be EOG, so skip this check
+        if (accept && (is_replay || !llama_vocab_is_eog(vocab, draft[i]))) {
             // synthetic draft tokens do not advance grammar or reasoning state
-            common_sampler_accept(smpl, draft[i], false);
+            // the last replay token is from the target and must advance both
+            const bool is_replay_target = is_replay && i + 1 == draft.size();
+            common_sampler_accept(smpl, draft[i], is_replay_target);
             result.push_back(draft[i]);
             continue;
         }
@@ -281,7 +311,7 @@ struct server_slot {
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
-    bool spec_is_replay = false; // the last token in spec_draft is the verified correction
+    bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -332,15 +362,12 @@ struct server_slot {
         const size_t cur_size_tgt =           llama_state_seq_get_size_ext(ctx_tgt, id, LLAMA_STATE_SEQ_FLAGS_NONE);
         const size_t cur_size_dft = ctx_dft ? llama_state_seq_get_size_ext(ctx_dft, id, LLAMA_STATE_SEQ_FLAGS_NONE) : 0;
 
-        std::vector<uint8_t> data_spec;
-        common_speculative_get_state(spec, id, data_spec);
-
-        const size_t cur_size = cur_size_tgt + cur_size_dft + data_spec.size();
+        const size_t cur_size = cur_size_tgt + cur_size_dft;
 
         SRV_TRC(" - saving prompt with length %d, total state size = %.3f MiB (draft: %.3f MiB)\n",
                 (int) prompt.tokens.size(), cur_size / (1024.0 * 1024.0), cur_size_dft / (1024.0 * 1024.0));
 
-        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft, data_spec);
+        auto * cur = prompt_cache.alloc(prompt, cur_size_tgt, cur_size_dft);
         if (cur == nullptr) {
             return false;
         }
@@ -359,13 +386,9 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
-        std::vector<uint8_t> data_spec;
-        common_speculative_get_state(spec, id, data_spec);
-        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id, &data_spec);
+        bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
-        } else {
-            common_speculative_set_state(spec, id, data_spec);
         }
 
         return res;
@@ -375,7 +398,6 @@ struct server_slot {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
         mem.seq_rm(id, -1, -1);
-        common_speculative_set_state(spec, id, {});
 
         prompt.clear();
     }
@@ -605,17 +627,11 @@ struct server_slot {
         return n_draft_max;
     }
 
-    size_t n_spec_draft_inputs() const {
-        GGML_ASSERT(!spec_is_replay || !spec_draft.empty());
-        return spec_draft.size() - (spec_is_replay ? 1 : 0);
-    }
-
     // add sampled token of this slot to the batch, optionally add the speculative draft tokens if any
     void handle_last_sampled_token(server_batch & batch) {
         bool add_ok = true;
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
-        const size_t n_draft = n_spec_draft_inputs();
         if (spec_draft.empty()) {
             // no speculative decoding
             i_batch = batch.size();
@@ -644,31 +660,27 @@ struct server_slot {
                     sampled, n_ctx, prompt.n_tokens(), truncated);
         } else {
             SLT_DBG(*this, "generate_draft: id=%d, #tokens=%zu, #draft=%zu, pos_next=%d\n",
-                    sampled, prompt.tokens.size(), n_draft, prompt.tokens.pos_next());
+                    sampled, prompt.tokens.size(), spec_draft.size(), prompt.tokens.pos_next());
 
             GGML_ASSERT(spec_i_batch.empty());
 
             spec_i_batch.push_back(batch.size());
-            for (size_t i = 0; i < n_draft; i++) {
+            for (size_t i = 0; i < spec_draft.size(); i++) {
                 spec_i_batch.push_back(batch.size() + i + 1);
             }
 
             auto pos0 = prompt.tokens.pos_next();
 
             add_ok &= batch.add(id, sampled, pos0++, true, false);
-            for (size_t i = 0; i < n_draft; ++i) {
-                add_ok &= batch.add(id, spec_draft[i], pos0++, true, false);
+            for (auto token : spec_draft) {
+                add_ok &= batch.add(this->id, token, pos0++, true, false);
             }
         }
 
         GGML_ASSERT(add_ok && "batch must be large enough to hold the sampled and draft tokens");
 
         prompt.tokens.push_back(tok_track);
-        if (spec_is_replay) {
-            prompt.tokens.insert({spec_draft.begin(), spec_draft.begin() + n_draft});
-        } else {
-            prompt.tokens.insert(spec_draft);
-        }
+        prompt.tokens.insert(spec_draft);
     }
 
     void release() {
@@ -868,11 +880,6 @@ struct server_slot {
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
 
-        std::vector<uint8_t> data_spec;
-        if (common_speculative_get_state(spec, id, data_spec)) {
-            common_speculative_set_state(other.spec, other.id, data_spec);
-        }
-
         other.prompt = prompt.clone();
     }
 
@@ -881,11 +888,6 @@ struct server_slot {
 
         mem.seq_rm(other.id,     -1, -1);
         mem.seq_cp(id, other.id, -1, -1);
-
-        std::vector<uint8_t> data_spec;
-        if (common_speculative_get_state(spec, id, data_spec)) {
-            common_speculative_set_state(other.spec, other.id, data_spec);
-        }
 
         other.i_batch = i_batch;
 
@@ -2954,7 +2956,6 @@ private:
     // returns the number of bytes consumed, 0 if there is no usable draft state
     // the draft starts empty unless the file holds a draft state that fits the draft context
     size_t load_slot_draft(const std::string & filepath, size_t offset, server_slot & slot) const {
-        common_speculative_set_state(spec.get(), slot.id, {});
         if (ctx_dft != nullptr) {
             llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, -1, -1);
         }
@@ -2988,7 +2989,9 @@ private:
                 return n_read;
             }
         }
-        common_speculative_set_state(spec.get(), slot.id, data_spec);
+        if (!data_spec.empty()) {
+            common_speculative_set_state(spec.get(), slot.id, data_spec);
+        }
         SLT_INF(slot, "restored the draft state (%.3f MiB) from '%s'\n", (float) n_read / 1024 / 1024, filepath.c_str());
         return n_read;
     }
@@ -3319,12 +3322,6 @@ private:
                     // nread is the end offset of the llama state payload within the file
                     const size_t nread_ckpt = load_slot_checkpoints(filepath, nread, *slot);
                     const size_t nread_dft  = load_slot_draft(filepath, nread + nread_ckpt, *slot);
-
-                    std::vector<uint8_t> data_spec;
-                    if (!slot->prompt.tokens.empty() && common_speculative_get_state(spec.get(), slot->id, data_spec) && data_spec.empty()) {
-                        SLT_WRN(*slot, "%s", "slot file has no speculative state, discarding the cached prefix\n");
-                        slot->prompt_clear();
-                    }
 
                     const int64_t t_end = ggml_time_us();
                     const double t_restore_ms = (t_end - t_start) / 1000.0;
@@ -3885,10 +3882,6 @@ private:
                                 llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id),
                                 llama_memory_seq_pos_max(llama_get_memory(ctx_tgt), slot.id));
 
-                        if (!common_speculative_get_state(spec.get(), slot.id, slot.spec_ckpt.data_spec)) {
-                            slot.spec_ckpt.data_spec.clear();
-                        }
-
                         if (use_ckpt_dft) {
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
@@ -4254,13 +4247,9 @@ private:
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
-                                    std::vector<uint8_t> data_spec;
 
                                     // restore the context checkpoint
-                                    if (cur.data_spec.empty() && common_speculative_get_state(spec.get(), slot.id, data_spec)) {
-                                        SLT_WRN(slot, "%s", "context checkpoint has no speculative state, reprocessing the prompt\n");
-                                        reuse = {};
-                                    } else if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
+                                    if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
                                         !cur.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY)) {
                                         if (cur.id_task != -1) {
                                             GGML_ABORT("failed to restore context checkpoint\n");
@@ -4271,12 +4260,8 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
-                                        if (common_speculative_get_state(spec.get(), slot.id, data_spec) && data_spec.empty()) {
-                                            SLT_WRN(slot, "%s", "context checkpoint has incompatible speculative state, reprocessing the prompt\n");
-                                            reuse = {};
-                                        } else {
-                                            SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
-                                        }
+
+                                        SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
                                 }
 
@@ -4348,9 +4333,6 @@ private:
                     SLT_TRC(slot, "cached n_tokens = %d, memory_seq_rm [%d, end)\n", slot.prompt.n_tokens(), p0);
 
                     slot.mem.seq_rm(slot.id, p0, -1);
-                    if (slot.prompt.tokens.empty()) {
-                        common_speculative_set_state(spec.get(), slot.id, {});
-                    }
 
                     // shared prompt prefix: once it is processed, the children continue from it with their own prompt
                     bool wait_shared = false;
@@ -4919,24 +4901,18 @@ private:
             }
 
             // save the original draft size
-            const bool replay = slot.spec_is_replay;
-            const size_t n_draft = slot.n_spec_draft_inputs();
+            const size_t n_draft = slot.spec_draft.size();
 
-            GGML_ASSERT(replay || n_draft > 0);
+            GGML_ASSERT(n_draft > 0);
 
             // batch indices of the draft tokens, used to get the token probabilities below
             auto spec_i_batch = std::move(slot.spec_i_batch);
 
-            GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+            // verify and try to accept the draft
+            {
+                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
 
-            // The previous verification already advanced the sampler and chose the correction.
-            if (replay) {
-                if (trace > 0) {
-                    SLT_INF(slot, "accepted %2zu/%2zu draft tokens (replay, reuse correction)\n", n_draft, n_draft);
-                }
-                common_speculative_accept(spec.get(), slot.id, n_draft);
-            } else {
-
+                GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
                 const auto & synth_probs = common_speculative_get_synth_probs(spec.get());
 
@@ -4948,7 +4924,9 @@ private:
                     // synthetic acceptance replaces verification entirely, so it comes first
                     accepted = server_sample_and_accept_synth(
                             slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft,
-                            synth_probs, slot.spec_synth_rng);
+                            synth_probs, slot.spec_synth_rng, slot.spec_is_replay);
+                } else if (slot.spec_is_replay) {
+                    accepted = server_accept_replay(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft);
                 } else if (use_rejection) {
                     accepted = common_sampler_sample_and_accept_n_rejection(slot.smpl.get(), slot.ctx_tgt, spec_i_batch, slot.spec_draft, slot.spec_draft_q);
                 } else {
@@ -4956,6 +4934,7 @@ private:
                 }
 
                 GGML_ASSERT(accepted.size() >= 1);
+
                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
 
                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
@@ -4970,7 +4949,7 @@ private:
                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                         }
 
-                        // Restore the context, then rebuild it through the last accepted draft token.
+                        // partial acceptance is not supported by the context -> truncate the draft and restore the state
                         slot.spec_is_replay = true;
                         slot.spec_draft = std::move(accepted);
 
@@ -4984,11 +4963,11 @@ private:
                             GGML_ASSERT(ckpt.load_dft(slot.ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                         }
 
-                        common_speculative_set_state(spec.get(), slot.id, ckpt.data_spec);
-
                         slot.mem.seq_rm(slot.id, ckpt.pos_max + 1, -1);
 
                         slot.prompt.tokens.keep_first(ckpt.n_tokens);
+                        common_sampler_copy(smpl_save.get(), slot.smpl.get());
+
                         return;
                     }
                 }
@@ -5004,7 +4983,10 @@ private:
 
             const auto ids = std::move(slot.spec_draft);
 
-            const size_t n_accepted = ids.size() - 1;
+            size_t n_accepted = ids.size() - 1;
+            if (slot.spec_is_replay && n_accepted > 0) {
+                n_accepted--;
+            }
             slot.spec_is_replay = false;
 
             slot.stats.update_gen_last();

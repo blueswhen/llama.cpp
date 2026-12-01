@@ -3260,7 +3260,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
-        ggml_prec_set_acc(cur, GGML_PREC_F32);
+        // Use the default CUDA accumulation path for BF16 KV in both Loop target and draft attention.
+        if (model.arch != LLM_ARCH_SENSENOVA_LOOP || k->type != GGML_TYPE_BF16 || v->type != GGML_TYPE_BF16) {
+            ggml_prec_set_acc(cur, GGML_PREC_F32);
+        }
 
         if (v_mla) {
 #if 0
