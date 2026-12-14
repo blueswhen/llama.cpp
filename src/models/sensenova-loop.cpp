@@ -132,40 +132,25 @@ std::unique_ptr<llm_graph_context> llama_model_sensenova_loop::build_arch_graph(
 }
 
 static void build_sinkhorn(ggml_context * ctx, ggml_tensor * mix[4], uint32_t iterations) {
+    // Closed form of `iterations` rounds of 2x2 Sinkhorn normalization, exact up to rounding. The cross ratio
+    // r = d0 - d1 never changes; with both columns normalized the logits are y + r/2 and y - r/2, and one round maps
+    // tanh(y/2) to tanh(r/4)^2 * tanh(y/2), so n rounds collapse to one step with c = tanh(r/4)^(2(n-1)).
     ggml_tensor * d0 = ggml_sub(ctx, mix[0], mix[1]);
     ggml_tensor * d1 = ggml_sub(ctx, mix[2], mix[3]);
-    ggml_tensor * a = ggml_sub(ctx, ggml_softplus(ctx, ggml_neg(ctx, d1)), ggml_softplus(ctx, ggml_neg(ctx, d0)));
-    ggml_tensor * b = ggml_sub(ctx, ggml_softplus(ctx, d1), ggml_softplus(ctx, d0));
-
+    ggml_tensor * half = ggml_scale(ctx, ggml_sub(ctx, d0, d1), 0.5f);
+    ggml_tensor * y = ggml_sub(ctx, ggml_sub(ctx, ggml_softplus(ctx, ggml_neg(ctx, d1)), ggml_softplus(ctx, ggml_neg(ctx, d0))), half);
     if (iterations > 1) {
-        ggml_tensor * hi = ggml_add(ctx, ggml_relu(ctx, a), ggml_relu(ctx, b));
-        ggml_tensor * lo = ggml_neg(ctx, ggml_add(ctx, ggml_relu(ctx, ggml_neg(ctx, a)), ggml_relu(ctx, ggml_neg(ctx, b))));
-        ggml_tensor * range = ggml_sub(ctx, hi, lo);
-        const float log_two = std::log(2.0f);
-        ggml_tensor * power = ggml_scale_bias(ctx, ggml_neg(ctx, ggml_softplus(ctx, ggml_neg(ctx, range))), 1.0f, log_two);
-        ggml_tensor * sum = nullptr;
-
-        // Power the two-stream normalization map without replacing the finite iteration count by its limit.
-        for (uint32_t n = iterations - 1; n; n >>= 1) {
-            if (n & 1) {
-                sum = sum ? ggml_sub(ctx,
-                        ggml_add(ctx, sum, ggml_softplus(ctx, ggml_sub(ctx, power, sum))),
-                        ggml_softplus(ctx, ggml_sub(ctx, ggml_add(ctx, sum, power), range))) : power;
-            }
-            if (n > 1) {
-                power = ggml_scale_bias(ctx, ggml_sub(ctx, power,
-                        ggml_softplus(ctx, ggml_sub(ctx, ggml_scale(ctx, power, 2.0f), range))), 1.0f, log_two);
-            }
-        }
-        ggml_tensor * shift = ggml_sub(ctx, ggml_softplus(ctx, ggml_sub(ctx, sum, hi)), ggml_softplus(ctx, ggml_add(ctx, sum, lo)));
-        a = ggml_add(ctx, a, shift);
-        b = ggml_add(ctx, b, shift);
+        // l = log((1-c)/(1+c)), in a form that keeps its precision when c is near 1
+        ggml_tensor * mag = ggml_neg(ctx, ggml_abs(ctx, half));
+        ggml_tensor * gap = ggml_log(ctx, ggml_neg(ctx, ggml_expm1(ctx, mag)));
+        ggml_tensor * u = ggml_softplus(ctx, ggml_scale_bias(ctx, ggml_sub(ctx, mag, gap), 1.0f, std::log(2.0f)));
+        ggml_tensor * l = ggml_log(ctx, ggml_tanh(ctx, ggml_scale(ctx, u, float(iterations - 1))));
+        y = ggml_sub(ctx, ggml_add(ctx, y, ggml_softplus(ctx, ggml_sub(ctx, l, y))), ggml_softplus(ctx, ggml_add(ctx, y, l)));
     }
-
-    mix[0] = ggml_sigmoid(ctx, a);
-    mix[1] = ggml_sigmoid(ctx, b);
-    mix[2] = ggml_sigmoid(ctx, ggml_neg(ctx, a));
-    mix[3] = ggml_sigmoid(ctx, ggml_neg(ctx, b));
+    // the columns sum to one, so only the first row is returned (mix[2], mix[3] are 1 - mix[0], 1 - mix[1]; see build_merge)
+    mix[0] = ggml_sigmoid(ctx, ggml_add(ctx, y, half));
+    mix[1] = ggml_sigmoid(ctx, ggml_sub(ctx, y, half));
+    mix[2] = mix[3] = nullptr;
 }
 
 llama_model_sensenova_loop::graph::routing llama_model_sensenova_loop::graph::build_route(
@@ -198,7 +183,7 @@ llama_model_sensenova_loop::graph::routing llama_model_sensenova_loop::graph::bu
             mix[i] = row(4 + i);
         }
         build_sinkhorn(ctx0, mix, hparams.dsv4_hc_sinkhorn_iters);
-        result.mix = ggml_concat(ctx0, ggml_concat(ctx0, mix[0], mix[1], 0), ggml_concat(ctx0, mix[2], mix[3], 0), 0);
+        result.mix = ggml_concat(ctx0, mix[0], mix[1], 0);
     }
     cb(result.input, "mhc_input", il);
     return result;
@@ -212,9 +197,11 @@ ggml_tensor * llama_model_sensenova_loop::graph::build_merge(
     ggml_tensor * next_a = a;
     ggml_tensor * next_b = b;
     if (route.mix) {
-        auto mix = [&](int i) { return ggml_view_2d(ctx0, route.mix, 1, nt, route.mix->nb[1], i*sizeof(float)); };
-        next_a = ggml_add(ctx0, ggml_mul(ctx0, a, mix(0)), ggml_mul(ctx0, b, mix(1)));
-        next_b = ggml_add(ctx0, ggml_mul(ctx0, a, mix(2)), ggml_mul(ctx0, b, mix(3)));
+        // the columns of the mix sum to one: what one stream does not get, the other does
+        ggml_tensor * w0 = ggml_view_2d(ctx0, route.mix, 1, nt, route.mix->nb[1], 0);
+        ggml_tensor * w1 = ggml_view_2d(ctx0, route.mix, 1, nt, route.mix->nb[1], sizeof(float));
+        next_a = ggml_add(ctx0, ggml_mul(ctx0, a, w0), ggml_mul(ctx0, b, w1));
+        next_b = ggml_sub(ctx0, ggml_add(ctx0, a, b), next_a);
     }
     ggml_tensor * post_a = ggml_view_2d(ctx0, route.post, 1, nt, route.post->nb[1], 0);
     ggml_tensor * post_b = ggml_view_2d(ctx0, route.post, 1, nt, route.post->nb[1], sizeof(float));
