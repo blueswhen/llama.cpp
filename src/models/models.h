@@ -3136,6 +3136,10 @@ struct llama_model_sensenova_loop : public llama_model_qwen35 {
         ggml_tensor * build_merge(ggml_tensor * residual, ggml_tensor * branch, const routing & route);
     };
 
+    struct graph_mtp : public llm_graph_context {
+        graph_mtp(const llm_graph_params & params);
+    };
+
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 

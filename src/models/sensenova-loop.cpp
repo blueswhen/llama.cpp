@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-kv-cache.h"
 
 #include <algorithm>
 #include <cmath>
@@ -123,7 +124,7 @@ std::unique_ptr<llm_graph_context> llama_model_sensenova_loop::build_arch_graph(
         if (!layers[hparams.n_layer()].nextn.eh_proj) {
             throw std::runtime_error("SenseNova Loop MTP weights are not loaded");
         }
-        return std::make_unique<llama_model_qwen35::graph_mtp>(params);
+        return std::make_unique<graph_mtp>(params);
     }
     if (layers.empty() || !layers.front().attn_norm) {
         throw std::runtime_error("SenseNova Loop main model weights are not loaded");
@@ -210,6 +211,156 @@ ggml_tensor * llama_model_sensenova_loop::graph::build_merge(
     return ggml_reshape_3d(ctx0, ggml_concat(ctx0, a, b, 0), n_embd, 2, nt);
 }
 
+// Attention over the KV cache, one K/V head at a time when the cache is quantized. For batches the CUDA backend unpacks a
+// quantized cache to F16 behind the attention op's output, for all K/V heads of the op at once: 384 MiB at 96k context. With
+// one op per head that space is needed for one head only. The outputs are copied out because an op's output holds the
+// unpacked cache for as long as it is alive. A single token reads the quantized cache in place and is left to build_attn.
+static ggml_tensor * build_attn_split(llm_graph_context & g, llm_graph_input_attn_kv * inp,
+        ggml_tensor * q, ggml_tensor * k, ggml_tensor * v, float kq_scale, int il) {
+    ggml_context * ctx0 = g.ctx0;
+    const auto * mctx = inp->mctx;
+
+    ggml_tensor * k_kv = mctx->get_k(ctx0, il);
+    ggml_tensor * v_kv = mctx->get_v(ctx0, il);
+
+    const bool split = g.cparams.flash_attn && !g.cparams.training && g.n_tokens > 1 &&
+        ggml_is_quantized(k_kv->type) && ggml_is_quantized(v_kv->type) && k_kv->ne[1] > 1 && k_kv->ne[3] == 1 &&
+        !inp->self_attn_mask.rows && !mctx->get_k_scale(il) && !mctx->get_v_scale(il);
+    if (!split) {
+        return g.build_attn(inp, nullptr, nullptr, q, k, v, nullptr, nullptr, nullptr, kq_scale, il);
+    }
+
+    if (inp->self_k_rot[il]) {
+        q = llama_mul_mat_hadamard(ctx0, q, inp->self_k_rot[il]);
+        k = llama_mul_mat_hadamard(ctx0, k, inp->self_k_rot[il]);
+    }
+    if (inp->self_v_rot[il]) {
+        v = llama_mul_mat_hadamard(ctx0, v, inp->self_v_rot[il]);
+    }
+
+    // same order as build_attn: k last, for the fusion of the rope with the write to the cache
+    ggml_build_forward_expand(g.gf, q);
+    ggml_build_forward_expand(g.gf, v);
+    ggml_build_forward_expand(g.gf, k);
+    ggml_build_forward_expand(g.gf, mctx->cpy_k(ctx0, k, inp->get_k_idxs(), il));
+    ggml_build_forward_expand(g.gf, mctx->cpy_v(ctx0, v, inp->get_v_idxs(), il));
+
+    const int64_t n_kv_heads = k_kv->ne[1];
+    const int64_t n_gqa      = q->ne[1]/n_kv_heads;
+
+    ggml_tensor * cur = nullptr;
+    std::vector<ggml_tensor *> heads;
+    for (int64_t h = 0; h < n_kv_heads; ++h) {
+        ggml_tensor * q_h = ggml_view_3d(ctx0, q,    q->ne[0],    n_gqa, q->ne[2],    q->nb[1],    q->nb[2],    h*n_gqa*q->nb[1]);
+        ggml_tensor * k_h = ggml_view_3d(ctx0, k_kv, k_kv->ne[0], 1,     k_kv->ne[2], k_kv->nb[1], k_kv->nb[2], h*k_kv->nb[1]);
+        ggml_tensor * v_h = ggml_view_3d(ctx0, v_kv, v_kv->ne[0], 1,     v_kv->ne[2], v_kv->nb[1], v_kv->nb[2], h*v_kv->nb[1]);
+        cur = g.build_attn_mha(q_h, k_h, v_h, inp->self_attn_mask.raw, nullptr, nullptr, nullptr, nullptr, nullptr, 0, kq_scale, il);
+        heads.push_back(ggml_cont(ctx0, cur));
+        ggml_build_forward_expand(g.gf, heads.back());
+    }
+    cur = heads[0];
+    for (size_t h = 1; h < heads.size(); ++h) {
+        cur = ggml_concat(ctx0, cur, heads[h], 0);
+    }
+    g.cb(cur, "kqv_out", il);
+
+    if (inp->self_v_rot[il]) {
+        cur = llama_mul_mat_hadamard(ctx0, cur, inp->self_v_rot[il]);
+    }
+    return cur;
+}
+
+// The gated attention of Qwen3.5 (llama_model_qwen35::graph_base::build_layer_attn) with the attention above.
+static ggml_tensor * build_gated_attn(llm_graph_context & g, const llama_layer & layer, llm_graph_input_attn_kv * inp,
+        ggml_tensor * cur, ggml_tensor * inp_pos, int il) {
+    ggml_context * ctx0 = g.ctx0;
+    const int64_t n_embd_head = g.hparams.n_embd_head_v();
+    const int64_t n_head      = g.n_head;
+    const int64_t n_head_kv   = g.n_head_kv;
+    const int64_t n_tokens    = g.n_tokens;
+    GGML_ASSERT(n_embd_head == g.hparams.n_embd_head_k());
+
+    auto [QGcur, Kcur, Vcur] = g.build_qkv(layer, cur,
+            n_embd_head * 2, n_head,
+            n_embd_head,     n_head_kv,
+            n_embd_head,     n_head_kv,
+            il, false);
+
+    const size_t es = ggml_element_size(QGcur);
+    ggml_tensor * Qcur = ggml_view_3d(ctx0, QGcur, n_embd_head, n_head, n_tokens, es*n_embd_head*2, es*n_embd_head*2*n_head, 0);
+    ggml_tensor * gate = ggml_view_3d(ctx0, QGcur, n_embd_head, n_head, n_tokens, es*n_embd_head*2, es*n_embd_head*2*n_head, es*n_embd_head);
+
+    Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+    Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+    Qcur = g.build_rope(g.build_norm(Qcur, layer.attn_q_norm, nullptr, LLM_NORM_RMS, il), inp_pos, il);
+    Kcur = g.build_rope(g.build_norm(Kcur, layer.attn_k_norm, nullptr, LLM_NORM_RMS, il), inp_pos, il);
+    g.cb(Qcur, "Qcur", il);
+    g.cb(Kcur, "Kcur", il);
+    g.cb(Vcur, "Vcur", il);
+
+    const float kq_scale = g.hparams.f_attention_scale == 0.0f ? 1.0f/sqrtf(float(n_embd_head)) : g.hparams.f_attention_scale;
+    cur = build_attn_split(g, inp, Qcur, Kcur, Vcur, kq_scale, il);
+    // the sigmoid reads the strided gate view in place: gate the attention output per head
+    cur = ggml_mul(ctx0, ggml_reshape_3d(ctx0, cur, n_embd_head, n_head, n_tokens), ggml_sigmoid(ctx0, gate));
+    cur = ggml_reshape_2d(ctx0, cur, n_embd_head*n_head, n_tokens);
+    cur = g.build_lora_mm(layer.wo, cur);
+    g.cb(cur, "attn_output", il);
+    return cur;
+}
+
+// The MTP block of Qwen3.5 (llama_model_qwen35::graph_mtp) with the attention above.
+llama_model_sensenova_loop::graph_mtp::graph_mtp(const llm_graph_params & params) : llm_graph_context(params) {
+    const int il = hparams.n_layer();
+    const auto & layer = model.layers[il];
+    ggml_tensor * head_norm = layer.nextn.shared_head_norm ? layer.nextn.shared_head_norm : model.output_norm;
+    ggml_tensor * head      = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
+    GGML_ASSERT(hparams.n_layer_nextn == 1 && layer.nextn.eh_proj && layer.nextn.enorm && layer.nextn.hnorm && head_norm && head);
+    GGML_ASSERT(!model.d2t && "SenseNova Loop MTP drafts over the full vocabulary");
+
+    auto inp = std::make_unique<llm_graph_input_embd_h>(hparams.n_embd_inp(), hparams.n_embd);
+    inp->tokens = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+    ggml_set_input(inp->tokens);
+    inp->embd = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hparams.n_embd_inp(), n_tokens);
+    ggml_set_input(inp->embd);
+    ASSERT_EMBD_OR_TOKEN(ubatch);
+    ggml_tensor * tok_embd = ubatch.token ?
+        ggml_get_rows(ctx0, layer.nextn.embed_tokens ? layer.nextn.embed_tokens : model.tok_embd, inp->tokens) : inp->embd;
+    cb(tok_embd, "mtp_tok_embd", il);
+    inp->h = build_inp_embd_state(inp.get(), hparams.n_embd);
+    ggml_tensor * h_embd = inp->h;
+    res->add_input(std::move(inp));
+
+    ggml_tensor * inp_pos     = build_inp_pos();
+    ggml_tensor * inp_out_ids = build_inp_out_ids();
+    auto * inp_attn = build_attn_inp_kv();
+
+    ggml_tensor * h_norm = build_norm(h_embd,   layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * e_norm = build_norm(tok_embd, layer.nextn.enorm, nullptr, LLM_NORM_RMS, il);
+    ggml_tensor * cur = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0));
+    cb(cur, "mtp_eh_proj", il);
+
+    ggml_tensor * residual = cur;
+    cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+    cur = ggml_add(ctx0, build_gated_attn(*this, layer, inp_attn, cur, inp_pos, il), residual);
+
+    residual = cur;
+    cur = build_norm(cur, layer.attn_post_norm, nullptr, LLM_NORM_RMS, il);
+    cur = build_ffn(cur,
+            layer.ffn_up,   nullptr,
+            layer.ffn_gate, nullptr,
+            layer.ffn_down, nullptr,
+            nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+    cur = ggml_add(ctx0, cur, residual);
+
+    cur = build_norm(cur, head_norm, nullptr, LLM_NORM_RMS, -1);
+    cb(cur, "h_nextn", -1);
+    res->t_h_nextn = cur;
+
+    cur = build_lora_mm(head, ggml_get_rows(ctx0, cur, inp_out_ids));
+    cb(cur, "result_output", -1);
+    res->t_logits = cur;
+}
+
 llama_model_sensenova_loop::graph::graph(const llm_graph_params & params) : graph_base(params) {
     const auto & loop = static_cast<const llama_model_sensenova_loop &>(model);
     auto * inp = build_inp_mem_hybrid();
@@ -237,7 +388,7 @@ llama_model_sensenova_loop::graph::graph(const llm_graph_params & params) : grap
         if (hparams.is_recr(il)) {
             cur = build_layer_attn_linear(inp->get_recr(), cur, il);
         } else {
-            cur = build_layer_attn(inp->get_attn(), cur, inp_pos, nullptr, il);
+            cur = build_gated_attn(*this, layer, inp->get_attn(), cur, inp_pos, il);
         }
         if (il == n_layer - 1 && crop_before_nextn(inp_out_ids)) {
             cur = ggml_get_rows(ctx0, cur, inp_out_ids);
