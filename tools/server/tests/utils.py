@@ -725,6 +725,10 @@ TINY_DECISION_MODELS = {
     "openbmb-minicpm-ocr-jev": "ggml-org-dev/tiny-MiniCPM-OCR-Jev-for-testing-GGUF:Q4_0",
 }
 
+# Use a local fixture until a tiny SenseNova-Decision GGUF is available on the Hub.
+if os.environ.get("TINY_SENSENOVA_LOCAL_MODEL"):
+    TINY_DECISION_MODELS["sensenova-decision"] = os.environ["TINY_SENSENOVA_LOCAL_MODEL"]
+
 
 class ServerPreset:
     @staticmethod
@@ -867,7 +871,11 @@ class ServerPreset:
         server.offline = True # will be downloaded by load_all()
         # mmproj is already provided by HF registry API
         server.model_hf_file = None
-        server.model_hf_repo = TINY_DECISION_MODELS[decision_type]
+        if decision_type == "sensenova-decision":
+            server.model_hf_repo = None
+            server.model_file = TINY_DECISION_MODELS[decision_type]
+        else:
+            server.model_hf_repo = TINY_DECISION_MODELS[decision_type]
         server.n_ctx = 4096
         # non-causal models: the whole prompt must fit in one ubatch
         server.n_batch = 1024

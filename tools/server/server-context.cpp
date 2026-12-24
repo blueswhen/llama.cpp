@@ -2780,13 +2780,13 @@ private:
 
         const auto & decision = slot.task->decision;
 
-        if (decision.pooled) {
+        if (decision.pooled_classes > 0) {
             const float * embd = llama_get_embeddings_seq(slot.ctx_tgt, slot.id);
-            if (embd == nullptr) {
+            if (embd == nullptr || decision.pooled_classes > (size_t) llama_model_n_embd_out(model_tgt)) {
                 send_error(slot, "failed to get the class scores", ERROR_TYPE_SERVER);
                 return;
             }
-            res->scores.assign(embd, embd + llama_model_n_embd_out(model_tgt));
+            res->scores.assign(embd, embd + decision.pooled_classes);
         } else if (!decision.labels.empty()) {
             const int32_t n_vocab = llama_vocab_n_tokens(vocab);
             const size_t  n_out   = decision.label_groups.empty() ? decision.labels.size() : decision.label_groups.size();
@@ -2810,22 +2810,11 @@ private:
                 i += n;
             }
         } else {
-            // the outputs of this slot in this batch are the last tokens of the prompt
-            std::vector<int32_t> idx;
-            for (int i = 0; i < batch.size(); ++i) {
-                if (batch.tokens[i].output && batch.tokens[i].seq_id == slot.id) {
-                    idx.push_back(i);
-                }
-            }
-            const int32_t pos_first = slot.prompt.n_tokens() - (int32_t) idx.size();
-            auto get_embd = [&](int32_t pos) -> const float * {
-                const int32_t i = pos - pos_first;
-                return i >= 0 && i < (int32_t) idx.size() ? llama_get_embeddings_ith(slot.ctx_tgt, idx[i]) : nullptr;
-            };
-
             // joint head (decision model): one score per option span
             for (size_t i = 0; i < decision.span_types.size(); i++) {
-                if (decision.span_types[i] != LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
+                const auto type = decision.span_types[i];
+                const bool coord = type == LLAMA_POOL_SPAN_TYPE_BBOX_COORD || type == LLAMA_POOL_SPAN_TYPE_TIME_COORD;
+                if (!coord && type != LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
                     continue;
                 }
                 const float * embd = llama_get_embeddings_pool_span(slot.ctx_tgt, i + 1);
@@ -2834,28 +2823,46 @@ private:
                     return;
                 }
                 res->scores.push_back(embd[0]);
+                if (coord && i + 1 == decision.span_types.size()) {
+                    res->scores.push_back(embd[1]);
+                }
             }
 
-            const int32_t n_embd_out = llama_model_n_embd_out(model_tgt);
-            const int32_t n_pointer  = n_embd_out / 2;
-            const float * embd_q = decision.pointer >= 0 ? get_embd(decision.pointer) : nullptr;
-            GGML_ASSERT(decision.column >= 0 && decision.column < n_embd_out);
+            if (!decision.markers.empty()) {
+                // the outputs of this slot in this batch are the last tokens of the prompt
+                std::vector<int32_t> idx;
+                for (int i = 0; i < batch.size(); ++i) {
+                    if (batch.tokens[i].output && batch.tokens[i].seq_id == slot.id) {
+                        idx.push_back(i);
+                    }
+                }
+                const int32_t pos_first = slot.prompt.n_tokens() - (int32_t) idx.size();
+                auto get_embd = [&](int32_t pos) -> const float * {
+                    const int32_t i = pos - pos_first;
+                    return i >= 0 && i < (int32_t) idx.size() ? llama_get_embeddings_ith(slot.ctx_tgt, idx[i]) : nullptr;
+                };
 
-            for (const int32_t marker : decision.markers) {
-                const float * embd = get_embd(marker);
-                if (embd == nullptr || (decision.pointer >= 0 && embd_q == nullptr)) {
-                    send_error(slot, "failed to get embeddings, the question and its options must fit in one batch", ERROR_TYPE_SERVER);
-                    return;
+                const int32_t n_embd_out = llama_model_n_embd_out(model_tgt);
+                const int32_t n_pointer  = n_embd_out / 2;
+                const float * embd_q = decision.pointer >= 0 ? get_embd(decision.pointer) : nullptr;
+                GGML_ASSERT(decision.column >= 0 && decision.column < n_embd_out);
+
+                for (const int32_t marker : decision.markers) {
+                    const float * embd = get_embd(marker);
+                    if (embd == nullptr || (decision.pointer >= 0 && embd_q == nullptr)) {
+                        send_error(slot, "failed to get embeddings, the question and its options must fit in one batch", ERROR_TYPE_SERVER);
+                        return;
+                    }
+                    if (decision.pointer < 0) {
+                        res->scores.push_back(embd[decision.column]);
+                        continue;
+                    }
+                    float dot = 0.0f;
+                    for (int32_t i = 0; i < n_pointer; i++) {
+                        dot += embd_q[i] * embd[n_pointer + i];
+                    }
+                    res->scores.push_back(dot / sqrtf((float) n_pointer));
                 }
-                if (decision.pointer < 0) {
-                    res->scores.push_back(embd[decision.column]);
-                    continue;
-                }
-                float dot = 0.0f;
-                for (int32_t i = 0; i < n_pointer; i++) {
-                    dot += embd_q[i] * embd[n_pointer + i];
-                }
-                res->scores.push_back(dot / sqrtf((float) n_pointer));
             }
         }
 
@@ -6957,7 +6964,7 @@ void server_routes::init_routes() {
         }
 
         const json body = json::parse(req.body);
-        const auto questions = decision.parse_questions(body, meta->has_inp_audio);
+        auto questions = decision.parse_questions(body, meta->has_inp_audio);
         const auto dparams = decision.parse_params(body);
         auto set_ends = decision.split_sets(questions, dparams);
 
@@ -6967,6 +6974,8 @@ void server_routes::init_routes() {
             res->error(format_error_response("This server does not support image input for decisions. For a model that supports it, start it with `--mmproj`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
+
+        const auto media = decision.prepare_media(body, questions, files, ctx_server.mctx, ctx_server.init_opt);
 
         // one task per variant of each question, or one task for all the questions, or per packed set
         const bool is_packed = decision.is_joint() || !set_ends.empty();
@@ -7001,7 +7010,7 @@ void server_routes::init_routes() {
                     for (size_t variant = 0; variant < decision.n_variants(question); variant++) {
                         server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                         task.id = rd.get_new_id();
-                        decision.fill_task(state, questions, question, variant, files, ctx_server.mctx, ctx_server.init_opt, task);
+                        decision.fill_task(state, questions, question, variant, files, ctx_server.mctx, ctx_server.init_opt, task, media);
                         tasks.push_back(std::move(task));
                     }
                 }

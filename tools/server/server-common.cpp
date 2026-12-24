@@ -245,6 +245,7 @@ std::vector<std::string> server_model_output_modalities(common_decision_type dec
         case COMMON_DECISION_TYPE_H2O_LIGHTNING:
         case COMMON_DECISION_TYPE_NEMOTRON_DECISION:
         case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
+        case COMMON_DECISION_TYPE_SENSENOVA_DECISION:
         case COMMON_DECISION_TYPE_LFM3_D1:
         case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
         case COMMON_DECISION_TYPE_CLEF_OMNI:
@@ -628,7 +629,7 @@ std::string server_tokens::str() const {
     return oss.str();
 }
 
-const mtmd::input_chunk_ptr & server_tokens::find_chunk(size_t idx) const {
+const server_tokens::media_ptr & server_tokens::find_chunk(size_t idx) const {
     auto it = map_idx_to_media.find(idx);
     if (it != map_idx_to_media.end()) {
         return it->second;
@@ -636,7 +637,7 @@ const mtmd::input_chunk_ptr & server_tokens::find_chunk(size_t idx) const {
     throw std::runtime_error("Chunk not found");
 }
 
-std::pair<const mtmd::input_chunk_ptr *, size_t> server_tokens::find_next_media_chunk(size_t idx) const {
+std::pair<const server_tokens::media_ptr *, size_t> server_tokens::find_next_media_chunk(size_t idx) const {
     auto it = map_idx_to_media.upper_bound(idx);
     if (it != map_idx_to_media.end()) {
         return { &it->second, it->first };
@@ -690,20 +691,12 @@ void server_tokens::push_back_placeholder(const mtmd_input_chunk * chunk) {
     }
 }
 
-void server_tokens::push_back(server_tokens & tokens) {
-    size_t start_idx = size();
-    for (size_t i = 0; i < tokens.size(); i++) {
-        push_back(tokens[i]);
-    }
-    if (tokens.has_mtmd) {
-        // Assert if we are copying MTMD chunks to a server_tokens that does not have mtmd.
-        // We could also just check, but this will prevent silently dropping MTMD data.
-        GGML_ASSERT(has_mtmd);
-        for (auto it = tokens.map_idx_to_media.begin(); it != tokens.map_idx_to_media.end(); ) {
-            auto * chunk = tokens.map_idx_to_media[it->first].get();
-            mtmd::input_chunk_ptr new_chunk(mtmd_input_chunk_copy(chunk));
-            map_idx_to_media[start_idx + it->first] = std::move(new_chunk);
-        }
+void server_tokens::push_back(const server_tokens & other) {
+    GGML_ASSERT(has_mtmd || !other.has_mtmd);
+    const size_t start = size();
+    tokens.insert(tokens.end(), other.tokens.begin(), other.tokens.end());
+    for (const auto & [idx, chunk] : other.map_idx_to_media) {
+        map_idx_to_media.emplace(start + idx, chunk);
     }
 }
 
@@ -964,7 +957,7 @@ server_tokens server_tokens::clone() const {
     res.tokens   = tokens;
     for (auto it = map_idx_to_media.begin(); it != map_idx_to_media.end(); ++it) {
         size_t idx = it->first;
-        const mtmd::input_chunk_ptr & chunk = it->second;
+        const auto & chunk = it->second;
         res.map_idx_to_media[idx] = mtmd::input_chunk_ptr(mtmd_input_chunk_copy(chunk.get()));
     }
     return res;

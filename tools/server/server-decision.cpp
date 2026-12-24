@@ -11,18 +11,23 @@
 
 static const char * decision_question_type_name(server_decision_question_type type) {
     switch (type) {
-        case SERVER_DECISION_QUESTION_CHOICE: return "choice";
-        case SERVER_DECISION_QUESTION_SCORE:  return "score";
-        case SERVER_DECISION_QUESTION_NOUL:   return "noul";
-        case SERVER_DECISION_QUESTION_NUMBER: return "number";
-        case SERVER_DECISION_QUESTION_BOX:    return "box";
-        case SERVER_DECISION_QUESTION_BOXES:  return "boxes";
+        case SERVER_DECISION_QUESTION_CHOICE:   return "choice";
+        case SERVER_DECISION_QUESTION_SCORE:    return "score";
+        case SERVER_DECISION_QUESTION_NOUL:     return "noul";
+        case SERVER_DECISION_QUESTION_NUMBER:   return "number";
+        case SERVER_DECISION_QUESTION_BOX:      return "box";
+        case SERVER_DECISION_QUESTION_BOXES:    return "boxes";
+        case SERVER_DECISION_QUESTION_BBOX:     return "bbox";
+        case SERVER_DECISION_QUESTION_TEMPORAL: return "temporal_grounding";
     }
     return "";
 }
 
 // lev reads noul from a rating scale: 0 = certainly no, 8 = certainly yes
 static const size_t DECISION_LEV_N_RATINGS = 9;
+
+static const std::vector<std::string> BBOX_MARKERS = {"<|bbox_x1|>", "<|bbox_y1|>", "<|bbox_x2|>", "<|bbox_y2|>"};
+static const std::vector<std::string> TIME_MARKERS = {"<|time_start|>", "<|time_end|>"};
 
 // h2o-lightning follows serve_config.json and h2o_lightning_shim.py of the model repo
 // a longer state keeps its head and its tail
@@ -310,6 +315,25 @@ void server_decision_context::init(const llama_model * model) {
                 }
             }
         }
+    } else if (model_type == COMMON_DECISION_TYPE_SENSENOVA_DECISION) {
+        n_options_max = llama_model_n_cls_out(model);
+        if (n_options_max < 2 || n_options_max > 255 || n_options_max != (size_t) llama_model_n_embd_out(model)) {
+            throw std::runtime_error("invalid decision classifier size");
+        }
+        for (size_t i = 0; i < n_options_max; ++i) {
+            const char * label = llama_model_cls_label(model, i);
+            if (!label || !label[0]) {
+                throw std::runtime_error("missing decision classifier label");
+            }
+            label_texts.emplace_back(label);
+        }
+        noul_criteria_order = true;
+        has_bbox     = decision_meta_str(model, prefix + "bbox") == "true";
+        has_temporal = decision_meta_str(model, prefix + "temporal") == "true";
+        const std::string limit = decision_meta_str(model, prefix + "max_images");
+        if (!limit.empty()) {
+            max_images = std::stoul(limit);
+        }
     } else if (model_type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
         // the classes come from the GGUF classifier labels, the request API is binary: [inconsistent, consistent]
         const uint32_t n_classes = llama_model_n_cls_out(model);
@@ -390,6 +414,7 @@ static bool decision_is_payload(const json & val) {
 
 std::vector<server_decision_question> server_decision_context::parse_questions(const json & body, bool support_audio_input) const {
     const bool is_nemotron = type == COMMON_DECISION_TYPE_NEMOTRON_DECISION;
+    const bool is_sensenova = type == COMMON_DECISION_TYPE_SENSENOVA_DECISION;
     // lfm2-d1, lfm2-d1-omni, lfm3-d1 and vllm-d3 accept a null state, for example to ask about images only
     const bool null_state = type == COMMON_DECISION_TYPE_LFM2_D1 || type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || type == COMMON_DECISION_TYPE_VLLM_D3 || type == COMMON_DECISION_TYPE_LFM3_D1 || type == COMMON_DECISION_TYPE_LFM3_D1_OMNI;
     if (!body.contains("state") || (body.at("state").is_null() && !null_state && !is_nemotron)) {
@@ -429,7 +454,7 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
         // the vllm-d3 prompt has a default question
         // h2o-lightning: the instructions can be left out, the template has a default, and the type defaults to choice
         const bool is_h2o = type == COMMON_DECISION_TYPE_H2O_LIGHTNING;
-        const json instructions = q.contains("instructions") ? q.at("instructions") : (is_h2o ? json(std::string()) : json());
+        const json instructions = q.contains("instructions") ? q.at("instructions") : (is_h2o || is_sensenova ? json("") : json());
         // minicpm-ocr-jev answers one fixed question, the prompt is entirely in the template
         const bool is_ocr_jev = type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV;
         if (instructions.is_null() && type != COMMON_DECISION_TYPE_VLLM_D3 && !is_h2o && !is_ocr_jev && !is_nemotron) {
@@ -468,7 +493,18 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
             throw err("\"max\" is only supported for a boxes question of lfm3-d1 and lfm3-d1-omni");
         }
 
-        if (type_name == "choice") {
+        if (is_sensenova && (type_name == "bbox" || type_name == "box" || type_name == "temporal_grounding")) {
+            const bool box = type_name != "temporal_grounding";
+            const char * index = box ? "image" : "video";
+            if (!(box ? has_bbox : has_temporal) || q.contains("criteria") || !instructions.is_string() ||
+                string_strip(instructions.get<std::string>()).empty() || (q.contains(index) && q.at(index) != 0)) {
+                throw err("localization needs a supported head, non-empty instructions, no criteria and media index 0");
+            }
+            question.type = box ? SERVER_DECISION_QUESTION_BBOX : SERVER_DECISION_QUESTION_TEMPORAL;
+            if (type_name == "box") {
+                question.type = SERVER_DECISION_QUESTION_BOX;
+            }
+        } else if (type_name == "choice") {
             question.type = SERVER_DECISION_QUESTION_CHOICE;
             if (!criteria.is_object() || criteria.empty()) {
                 throw err("\"criteria\" must be a non-empty object");
@@ -497,8 +533,9 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
                 throw err("\"criteria\" must be a non-empty array");
             }
             const size_t max_levels = is_nemotron ? n_options_max : 10;
-            if (!is_h2o && (!criteria.is_array() || criteria.size() < 2 || criteria.size() > max_levels)) {
-                throw err(string_format("\"criteria\" must be an array of 2 to %zu levels", max_levels));
+            const size_t min_levels = is_sensenova ? 1 : 2;
+            if (!is_h2o && (!criteria.is_array() || criteria.size() < min_levels || criteria.size() > max_levels)) {
+                throw err(string_format("\"criteria\" must be an array of %zu to %zu levels", min_levels, max_levels));
             }
             for (size_t i = 0; i < criteria.size(); i++) {
                 if (strict_payload && !decision_is_payload(criteria.at(i))) {
@@ -511,11 +548,11 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
             if (!criteria.is_null() && !criteria.is_object()) {
                 throw err("\"criteria\" must be an object");
             }
-            if ((strict_payload || is_nemotron) && criteria.is_object()) {
+            if ((strict_payload || is_nemotron || is_sensenova) && criteria.is_object()) {
                 for (const auto & [key, description] : criteria.items()) {
                     if ((key != "false" && key != "true") || (strict_payload && !decision_is_payload(description))) {
                         throw err(std::string("\"criteria\" may only describe \"false\" and \"true\"") +
-                                  (is_nemotron ? "" : " with text, an object or an array"));
+                                  (strict_payload ? " with text, an object or an array" : ""));
                     }
                 }
             }
@@ -523,6 +560,8 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
                 json description;
                 if (criteria.is_object() && criteria.contains(key)) {
                     description = criteria.at(key);
+                } else if (is_sensenova) {
+                    description = std::string(key) == "true" ? "Yes" : "No";
                 } else if (is_nemotron) {
                     description = std::string(key) == "true" ? "Yes, the condition holds." : "No, the condition does not hold.";
                 } else if (criteria.is_object() && (type == COMMON_DECISION_TYPE_LFM2_D1_OMNI || is_h2o)) {
@@ -532,7 +571,7 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
                 }
                 question.options.push_back({key, description});
             }
-            if (noul_true_first || (noul_criteria_order && criteria.is_object() && criteria.size() == 2 && criteria.begin().key() == "true")) {
+            if (noul_true_first || (is_sensenova && !criteria.contains("false")) || (noul_criteria_order && criteria.is_object() && criteria.size() == 2 && criteria.begin().key() == "true")) {
                 std::swap(question.options[0], question.options[1]);
             }
         } else if (type_name == "number" && is_lfm3_d1()) {
@@ -576,6 +615,8 @@ std::vector<server_decision_question> server_decision_context::parse_questions(c
                 }
                 question.n_blocks = max.get<int64_t>();
             }
+        } else if (is_sensenova) {
+            throw err("expected choice, score, noul, bbox, box or temporal_grounding");
         } else {
             throw err(is_lfm3_d1() ? "\"type\" must be one of: choice, score, noul, number, box, boxes" : "\"type\" must be one of: choice, score, noul");
         }
@@ -722,10 +763,33 @@ json server_decision_context::parse_state(const json & body, std::vector<raw_buf
     if (type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV && !body.at("state").is_string()) {
         throw std::invalid_argument("\"state\" must be the OCR text");
     }
-    if (body.contains("videos") && !body.at("videos").is_null() && !body.at("videos").empty()) {
-        throw std::invalid_argument("\"videos\" is not supported");
+    if (body.contains("videos") && !body.at("videos").is_null() && body.at("videos") != json::array()) {
+        const auto & videos = body.at("videos");
+        if (type != COMMON_DECISION_TYPE_SENSENOVA_DECISION) {
+            throw std::invalid_argument("\"videos\" is not supported");
+        }
+        if (!videos.is_array() || videos.size() != 1) {
+            throw std::invalid_argument("expected one video");
+        }
+        const auto & video = videos[0];
+        if (video.is_object()) {
+            for (const auto & [key, value] : video.items()) {
+                if (key != "data" && key != "duration") {
+                    throw std::invalid_argument("unsupported video field: " + key);
+                }
+            }
+        }
+        const auto & data = video.is_object() && video.contains("data") ? video.at("data") : video;
+        const std::string url = data.is_string() ? data.get<std::string>() : "";
+        if (!string_starts_with(url, "data:video/")) {
+            throw std::invalid_argument("expected a video data URL");
+        }
+        handle_media(files, url, "");
     }
-    const size_t max_files = is_lfm3_d1() ? DECISION_MAX_MEDIA_D1 : DECISION_MAX_IMAGES;
+    size_t max_files = is_lfm3_d1() ? DECISION_MAX_MEDIA_D1 : DECISION_MAX_IMAGES;
+    if (max_images > 0) {
+        max_files = std::min(max_images, max_files);
+    }
     // "images" and "audio" are aliases of "files"
     for (const char * key : {"files", "images", "audio"}) {
         if (!body.contains(key) || body.at(key).is_null()) {
@@ -784,6 +848,73 @@ json server_decision_context::parse_state(const json & body, std::vector<raw_buf
     json state_out = state;
     state_out["messages"] = messages_out;
     return state_out;
+}
+
+std::vector<server_tokens> server_decision_context::prepare_media(
+        const json & body,
+        std::vector<server_decision_question> & questions,
+        const std::vector<raw_buffer> & files,
+        mtmd_context * mctx,
+        const mtmd_helper_init_opt & init_opt) const {
+    if (type != COMMON_DECISION_TYPE_SENSENOVA_DECISION) {
+        return {};
+    }
+    const bool video = body.contains("videos") && !body.at("videos").empty();
+    if (video && files.size() != 1) {
+        throw std::invalid_argument("send one video without other media");
+    }
+    double duration = 0.0;
+    for (const auto & file : files) {
+        mtmd_helper_media_meta meta;
+        double seconds;
+        if (mtmd_helper::get_media_meta(file.data(), file.size(), init_opt, &meta, &seconds) != 0) {
+            throw std::invalid_argument("failed to read decision media");
+        }
+        if (video && meta.type == MTMD_HELPER_MEDIA_TYPE_VIDEO && seconds > 0 && seconds <= 3600) {
+            duration = seconds;
+            const auto & source = body.at("videos").at(0);
+            if (source.contains("duration")) {
+                const auto & declared = source.at("duration");
+                if (!declared.is_number() || declared.get<double>() <= 0 || declared.get<double>() > 3600 ||
+                        std::abs(declared.get<double>() - duration) > 0.1) {
+                    throw std::invalid_argument("declared duration disagrees with the video");
+                }
+            }
+        } else if (video || meta.type != MTMD_HELPER_MEDIA_TYPE_IMAGE) {
+            throw std::invalid_argument("expected images or a video up to one hour long in videos");
+        }
+    }
+    for (auto & q : questions) {
+        if (!files.empty() && (q.type == SERVER_DECISION_QUESTION_CHOICE || q.type == SERVER_DECISION_QUESTION_SCORE) && q.options.size() < 2) {
+            throw std::invalid_argument("media questions need at least two options or levels");
+        }
+        if (q.is_box() && (files.size() != 1 || duration > 0)) {
+            throw std::invalid_argument("bbox requires exactly one image");
+        }
+        if (q.type == SERVER_DECISION_QUESTION_TEMPORAL && duration == 0) {
+            throw std::invalid_argument("temporal_grounding requires one video");
+        }
+        q.video_duration = duration;
+    }
+
+    std::vector<server_tokens> media;
+    const auto marker = get_media_marker();
+    for (const auto & file : files) {
+        auto decoded = mtmd_helper_bitmap_init_from_buf(mctx, file.data(), file.size(), false, init_opt);
+        mtmd_helper::video_ptr stream(decoded.video_ctx);
+        mtmd::bitmap_ptr bitmap(decoded.bitmap);
+        if (!bitmap) {
+            throw std::invalid_argument("failed to decode decision media");
+        }
+        const mtmd_bitmap * ptr = bitmap.get();
+        const mtmd_input_text input = {marker.data(), marker.size(), false, true};
+        mtmd::input_chunks chunks(mtmd_input_chunks_init());
+        if (mtmd_tokenize(mctx, chunks.ptr.get(), &input, &ptr, 1) != 0) {
+            throw std::invalid_argument("failed to tokenize decision media");
+        }
+        media.emplace_back(chunks, true);
+    }
+    return media;
 }
 
 //
@@ -1338,6 +1469,14 @@ size_t server_decision_context::n_variants(const server_decision_question & ques
 }
 
 size_t server_decision_context::n_outputs(const server_decision_question & question) const {
+    if (type == COMMON_DECISION_TYPE_SENSENOVA_DECISION) {
+        if (question.is_box()) {
+            return BBOX_MARKERS.size() + 1;
+        }
+        if (question.type == SERVER_DECISION_QUESTION_TEMPORAL) {
+            return TIME_MARKERS.size() + 1;
+        }
+    }
     if (type == COMMON_DECISION_TYPE_LEV && question.type == SERVER_DECISION_QUESTION_NOUL) {
         return DECISION_LEV_N_RATINGS;
     }
@@ -1645,6 +1784,35 @@ json server_decision_context::render_options(const server_decision_question & qu
     return options;
 }
 
+static std::string sensenova_text(const json & value) {
+    const std::string text = value.is_string() ? value.get<std::string>() : value.dump();
+    std::string out;
+    size_t start = 0;
+    for (size_t i = text.find('<'); i != std::string::npos; i = text.find('<', i + 1)) {
+        size_t end;
+        if (text.compare(i, 2, "<|") == 0) {
+            end = text.find_first_of("<>", i + 2);
+            if (end == std::string::npos || text[end] != '>' || text[end - 1] != '|') {
+                continue;
+            }
+        } else if (text.compare(i, 7, "<think>") == 0) {
+            end = i + 6;
+        } else if (text.compare(i, 8, "</think>") == 0) {
+            end = i + 7;
+        } else {
+            continue;
+        }
+        out.append(text, start, i - start);
+        out += "\xef\xbc\x9c";
+        out.append(text, i + 1, end - i - 1);
+        out += "\xef\xbc\x9e";
+        start = end + 1;
+        i = end;
+    }
+    out.append(text, start);
+    return out;
+}
+
 std::string server_decision_context::render(
         const json & state,
         const std::vector<server_decision_question> & questions,
@@ -1751,6 +1919,47 @@ std::string server_decision_context::render(
         inp["instructions"] = get_media_marker();
     }
 
+    if (type == COMMON_DECISION_TYPE_SENSENOVA_DECISION) {
+        const std::string marker = get_media_marker();
+        std::string evidence = n_images && question.video_duration == 0 && state.is_object() && state.empty() ? "" : sensenova_text(inp.at("state"));
+        const std::string query = sensenova_text(inp.at("instructions"));
+        for (auto & opt : inp["options"]) {
+            opt["description"] = sensenova_text(opt["description"].is_null() ? opt["key"] : opt["description"]);
+            opt["key"] = sensenova_text(opt["key"]);
+        }
+        std::string video;
+        if (question.video_duration > 0) {
+            video = string_format("Video:\n%s\nFull video duration: %.6f seconds.\n", marker.c_str(), question.video_duration);
+        } else {
+            size_t slots = 0;
+            for (size_t i = evidence.find("<image>"); i != std::string::npos; i = evidence.find("<image>", i + marker.size())) {
+                if (++slots > n_images) {
+                    throw std::invalid_argument("too many image slots");
+                }
+                evidence.replace(i, 7, marker);
+            }
+            if (slots != 0 && slots != n_images) {
+                throw std::invalid_argument("the number of image slots must match the supplied images");
+            }
+            if (slots == 0) {
+                for (size_t i = 0; i < n_images; ++i) {
+                    evidence.insert(0, marker + "\n");
+                }
+            }
+        }
+        const std::string tail = "\n<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+        if (question.is_box()) {
+            return "<|im_start|>system\nLocate the requested object. Read four normalized xyxy coordinates; do not generate explanatory text.<|im_end|>\n<|im_start|>user\nState:\n" +
+                evidence + "\n\nObject to locate:\n" + query + tail + string_join(BBOX_MARKERS, "\n");
+        }
+        if (question.type == SERVER_DECISION_QUESTION_TEMPORAL) {
+            return "<|im_start|>system\nLocate the requested event in the full video. Read normalized start and end positions; do not generate explanatory text.<|im_end|>\n<|im_start|>user\n" +
+                video + "State:\n" + evidence + "\nEvent to locate:\n" + query + tail + string_join(TIME_MARKERS, "\n");
+        }
+        inp["state"] = video + evidence;
+        inp["instructions"] = query;
+    }
+
     jinja::context ctx(tmpl->source());
     jinja::global_from_json(ctx, inp, false);
     jinja::runtime runtime(ctx);
@@ -1766,7 +1975,8 @@ void server_decision_context::fill_task(
         const std::vector<raw_buffer> & files,
         mtmd_context * mctx,
         const mtmd_helper_init_opt & init_opt,
-        server_task & task) const {
+        server_task & task,
+        const std::vector<server_tokens> & prepared_media) const {
     // each question has its own prompt, with the spans that the head reads
     if (type == COMMON_DECISION_TYPE_VLLM_DECISION2) {
         fill_task_joint(state, { question }, files, mctx, init_opt, task);
@@ -1784,8 +1994,46 @@ void server_decision_context::fill_task(
     const std::string prompt = render(state, questions, question, variant, files.size());
 
     if (type == COMMON_DECISION_TYPE_MINICPM_OCR_JEV) {
-        task.tokens          = process_mtmd_prompt(mctx, prompt, files, init_opt);
-        task.decision.pooled = true;
+        task.tokens = process_mtmd_prompt(mctx, prompt, files, init_opt);
+        task.decision.pooled_classes = n_outputs(question);
+        return;
+    }
+    if (type == COMMON_DECISION_TYPE_SENSENOVA_DECISION) {
+        const auto marker = get_media_marker();
+        size_t begin = 0;
+        task.tokens.has_mtmd = !prepared_media.empty();
+        for (const auto & item : prepared_media) {
+            const size_t pos = prompt.find(marker, begin);
+            if (pos == std::string::npos) {
+                throw std::invalid_argument("missing decision media marker");
+            }
+            task.tokens.insert(common_tokenize(vocab, prompt.substr(begin, pos - begin), false, true));
+            task.tokens.push_back(item);
+            begin = pos + marker.size();
+        }
+        task.tokens.insert(common_tokenize(vocab, prompt.substr(begin), false, true));
+        const bool box = question.is_box();
+        if (box || question.type == SERVER_DECISION_QUESTION_TEMPORAL) {
+            const auto & markers = box ? BBOX_MARKERS : TIME_MARKERS;
+            task.decision.span.resize(task.tokens.size());
+            size_t pos = 0;
+            for (const auto & marker : markers) {
+                const auto ids = common_tokenize(vocab, marker, false, true);
+                if (ids.size() != 1) {
+                    throw std::runtime_error("invalid localization token: " + marker);
+                }
+                while (pos < task.tokens.size() && task.tokens[pos] != ids[0]) {
+                    ++pos;
+                }
+                if (pos == task.tokens.size()) {
+                    throw std::invalid_argument("missing localization marker: " + marker);
+                }
+                task.decision.span_types.push_back(box ? LLAMA_POOL_SPAN_TYPE_BBOX_COORD : LLAMA_POOL_SPAN_TYPE_TIME_COORD);
+                task.decision.span[pos++] = task.decision.span_types.size();
+            }
+            return;
+        }
+        task.decision.pooled_classes = n_outputs(question);
         return;
     }
 
@@ -2350,6 +2598,8 @@ void server_decision_context::fill_task_joint(
                 case SERVER_DECISION_QUESTION_SCORE:  type = LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE;  break;
                 case SERVER_DECISION_QUESTION_NUMBER:
                 case SERVER_DECISION_QUESTION_BOX:
+                case SERVER_DECISION_QUESTION_BBOX:
+                case SERVER_DECISION_QUESTION_TEMPORAL:
                 case SERVER_DECISION_QUESTION_BOXES:  throw invalid;
             }
         } else if (string_starts_with(piece, CLEF_MARK_OPTION)) {
@@ -2469,6 +2719,8 @@ double server_decision_context::get_decision_confidence(server_decision_question
         case SERVER_DECISION_QUESTION_NOUL:   break;
         case SERVER_DECISION_QUESTION_NUMBER:
         case SERVER_DECISION_QUESTION_BOX:
+        case SERVER_DECISION_QUESTION_BBOX:
+        case SERVER_DECISION_QUESTION_TEMPORAL:
         case SERVER_DECISION_QUESTION_BOXES:  break;
     }
     throw std::runtime_error("no confidence for this question type");
@@ -2591,6 +2843,33 @@ json server_decision_context::format_answer(const server_decision_question & que
     const size_t n = n_outputs(question);
     if (scores.size() != n_variants(question)) {
         throw std::runtime_error("decision result does not match the number of variants");
+    }
+
+    const bool box = question.is_box();
+    if (type == COMMON_DECISION_TYPE_SENSENOVA_DECISION && (box || question.type == SERVER_DECISION_QUESTION_TEMPORAL)) {
+        const auto & s = scores[0];
+        if (s.size() != n || !std::all_of(s.begin(), s.end(), [](float v) { return v >= 0.0f && v <= 1.0f; })) {
+            throw std::runtime_error("invalid localization result");
+        }
+        if (box) {
+            const auto x = std::minmax(s[0], s[2]);
+            const auto y = std::minmax(s[1], s[3]);
+            if (question.type == SERVER_DECISION_QUESTION_BOX) {
+                return {{"type", "box"}, {"image", 0}, {"box", {{"left", x.first}, {"top", y.first}, {"right", x.second}, {"bottom", y.second}}},
+                        {"confidence", s[4]}, {"confidence_type", "predicted_iou"}};
+            }
+            return {{"type", "bbox"}, {"image", 0}, {"coordinate_format", "normalized_xyxy"},
+                    {"bbox", {{"x1", x.first}, {"y1", y.first}, {"x2", x.second}, {"y2", y.second}}},
+                    {"confidence", s[4]}, {"confidence_type", "predicted_iou"}};
+        }
+        const auto times = std::minmax(s[0], s[1]);
+        const double duration = question.video_duration;
+        const double start = times.first  * duration;
+        const double end   = times.second * duration;
+        return {{"type", "temporal_grounding"}, {"video", 0}, {"duration", duration}, {"unit", "seconds"},
+                {"start_time", start}, {"end_time", end}, {"segment", json::array({start, end})},
+                {"normalized_segment", json::array({times.first, times.second})},
+                {"confidence", s[2]}, {"confidence_type", "predicted_temporal_iou"}};
     }
 
     // lfm3-d1: a typed answer is read without temperature, then through its calibration table (d1 api.py)

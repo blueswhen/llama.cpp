@@ -224,7 +224,7 @@ struct server_task {
         bool                     no_batching = false;
 
         // if set, the outputs are the pooled embeddings of the sequence, one score per class
-        bool                     pooled = false;
+        size_t                   pooled_classes = 0;
 
         // first prompt position that is read, -1 if none
         int32_t pos_first() const {
@@ -270,7 +270,7 @@ struct server_task {
             case SERVER_TASK_TYPE_RERANK:
                 return true;
             case SERVER_TASK_TYPE_DECISION:
-                return !decision.markers.empty() || !decision.span.empty() || decision.pooled;
+                return !decision.markers.empty() || !decision.span.empty() || decision.pooled_classes > 0;
             default:
                 return false;
         }

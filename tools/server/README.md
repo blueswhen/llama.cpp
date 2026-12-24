@@ -2004,7 +2004,7 @@ Follows the [TypeSafe API](https://docs.typesafe.ai/api), streaming is not suppo
 
 `questions`: An object that maps a question id to a question. Each question has these fields:
 
-- `type`: One of `choice`, `score`, `noul`. lfm3-d1 and lfm3-d1-omni also have `number`, `box` and `boxes`.
+- `type`: One of `choice`, `score`, `noul`. lfm3-d1 and lfm3-d1-omni also have `number`, `box` and `boxes`. SenseNova-Decision also accepts `bbox`, `box` and `temporal_grounding`.
 - `instructions`: The question. Can be a string, an object or an array. For lfm3-d1 and lfm3-d1-omni, the instructions and descriptions that are not strings are written as Python's `str()` writes them, as the models were trained.
 - `criteria`: The possible answers, the shape depends on `type`:
   - `choice`: An object that maps each option to its description. The description can be `null`.
@@ -2027,6 +2027,23 @@ The questions of a request are answered independently, an answer does not depend
 The number of options of a `choice` question is limited by the model, for example: 52 for openjev, 255 for granite-switch, laya, clef, cloudflare-clef-omni, pplx-decider, vllm-decision2, vllm-d3, lfm2-d1, lfm2-d1-omni and h2o-lightning, 2 for openbmb-minicpm-ocr-jev. For laya, long questions and options are truncated to the token budget the model was trained with.
 
 For laya, clef, cloudflare-clef-omni, vllm-d3, lfm2-d1-omni, lfm3-d1 and lfm3-d1-omni, the whole prompt is evaluated in one batch: it must fit in `--ubatch-size`. An lfm2-d1-omni prompt is cut to 16384 tokens. For vllm-decision2, the options of a question and the end of the prompt must fit in one batch. An h2o-lightning state longer than 32000 tokens keeps its first and last 16000 tokens. A server that runs clef or cloudflare-clef-omni only serves this endpoint, text generation is not available. A decision model that is also a text model, such as granite-switch, serves both and reports `["text", "decisions"]`.
+
+The [SenseNova-Decision-4B GGUF](https://huggingface.co/sensenova/SenseNova-Decision-4B-GGUF) includes the vision encoder. Pass the same file to `-m` and `--mmproj` for image and video input. Each question and its media must fit in one context and one micro-batch. The model serves decisions only. For full offload on one CUDA GPU, also pass `-ngl 99 -ot "token_embd.weight=CUDA0"` to place the token embeddings on the GPU.
+
+```sh
+model=models/SenseNova-Decision-4B.gguf
+llama-server -m "$model" --mmproj "$model" -c 8192 -b 8192 -ub 8192 -np 1
+```
+
+```sh
+curl http://localhost:8080/v1/systemone -H 'Content-Type: application/json' \
+  -d '{"state":"The parcel is red.","questions":{"color":{"type":"choice","instructions":"What color is the parcel?","criteria":{"red":null,"blue":null}}}}'
+```
+
+SenseNova-Decision accepts `choice` with 1 to 255 options, `score` with 1 to 10 levels and `noul`. With media, provide at least two options or levels. To locate an object or event, describe it in `instructions` and omit `criteria`.
+
+- Send up to four image data URLs in `images`. The model sees them before the state unless you place one `<image>` per image in the state. A `bbox` question requires one image and returns normalized `x1`, `y1`, `x2`, `y2` coordinates. Use `box` for `left`, `top`, `right`, `bottom` instead.
+- For video, put one full video data URL in `videos[0].data` and omit `images`. The only other accepted video field is `duration` in seconds, which must match the file within 0.1 seconds. The server needs `ffmpeg` and `ffprobe` on `PATH`. A `temporal_grounding` question returns `start_time` and `end_time` in seconds and `normalized_segment` as fractions of the duration. Clips can be up to one hour long. Longer prompts may need larger `-c`, `-b` and `-ub` values.
 
 openbmb-minicpm-ocr-jev answers one fixed question: is an OCR text, rendered as an image, consistent with the original image? `state` is the OCR text, as a string, special tokens written in it are escaped. `files` (or `images`) has exactly 2 images: the original, then the rendered one, both are required. The request has one question and no `instructions`: the task is part of the prompt of the model, so a request that sends one is rejected. It is either a `choice` with the `criteria` `{"0": null, "1": null}`, where `1` means consistent, or a `noul` without `criteria`, which returns the probability of `1`. The model has no LM head, so text generation is not available.
 
@@ -2069,7 +2086,8 @@ For clef and cloudflare-clef-omni, the files are grouped by kind, as the models 
   - `number`: The median estimate.
   - `interval`: The estimates at the 10th and the 90th percentile.
   - `unit`: The `unit` of the question.
-- `box`:
+- SenseNova-Decision returns a normalized `box` or `bbox` and a predicted intersection over union in `confidence`. It always returns coordinates.
+- `box` for lfm3-d1 and lfm3-d1-omni:
   - `box`: `top`, `bottom`, `left` and `right`, in fractions of the image size from its top left corner, `null` if `found` is below 0.5.
   - `found`: The probability that the thing is in the image.
   - `confidence`: The probability that the box is right.

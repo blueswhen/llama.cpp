@@ -203,6 +203,14 @@ static void test_server_tokens_get_hash(testing & t) {
         };
 
         server_tokens a = make_mtmd(true, 1);
+        server_tokens combined({42}, true);
+        {
+            server_tokens part = make_mtmd(true, 1);
+            combined.push_back(part);
+            t.assert_true("append shares media", combined.find_chunk(i_image + 1) == part.find_chunk(i_image));
+        }
+        t.assert_equal("appended media survives source", n_image, mtmd_input_chunk_get_n_tokens(combined.find_chunk(i_image + 1).get()));
+        t.assert_equal("appended length", a.size() + 1, combined.size());
         t.assert_true("image, same tokens", a.get_hash() == make_mtmd(true, 1).get_hash());
         t.assert_true("text in place of the image", a.get_hash() != make_mtmd(false, 1).get_hash());
         t.assert_equal("common prefix, image", i_image + n_image, a.get_common_prefix(make_mtmd(true, 2)));
@@ -1290,6 +1298,61 @@ static void test_decision_ocr_jev_validation(testing & t) {
     reject_state("two images, three given", files_of(3), "this model needs exactly 2 images");
 }
 
+static void test_decision_localization(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_SENSENOVA_DECISION;
+    t.assert_true("only decisions", !ctx.can_generate() && ctx.can_use_images() && !ctx.can_share_prompt());
+
+    for (const char * key : {"start", "end", "start_time", "end_time", "crop", "frames", "path"}) {
+        const json video = {{"data", "data:video/mp4;base64,AAAA"}, {key, 1}};
+        std::vector<raw_buffer> files;
+        bool rejected = false;
+        try {
+            ctx.parse_state({{"state", "x"}, {"videos", json::array({video})}}, files);
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        t.assert_true(std::string("unsupported video field: ") + key, rejected);
+    }
+
+    server_decision_question box = {"object", SERVER_DECISION_QUESTION_BBOX, "parcel", {}};
+    const json result = ctx.format_answer(box, {{0.75f, 0.5f, 0.125f, 0.25f, 0.875f}});
+    const json expected = {{"x1", 0.125}, {"y1", 0.25}, {"x2", 0.75}, {"y2", 0.5}};
+    t.assert_true("sorted corners", result.at("bbox") == expected);
+    t.assert_true("box confidence", result.at("confidence") == 0.875);
+    box.type = SERVER_DECISION_QUESTION_BOX;
+    const json edges = ctx.format_answer(box, {{0.75f, 0.5f, 0.125f, 0.25f, 0.875f}});
+    t.assert_true("box edges", edges.at("box") == json{{"left", 0.125}, {"top", 0.25}, {"right", 0.75}, {"bottom", 0.5}});
+
+    server_decision_question event = {"event", SERVER_DECISION_QUESTION_TEMPORAL, "parcel enters", {}};
+    event.video_duration = 8.0;
+    const json segment = ctx.format_answer(event, {{0.75f, 0.25f, 0.5f}});
+    t.assert_true("time in seconds", segment.at("segment") == json::array({2.0, 6.0}));
+    t.assert_true("time endpoints", segment.at("start_time") == 2.0 && segment.at("end_time") == 6.0);
+    t.assert_true("fraction of video", segment.at("normalized_segment") == json::array({0.25, 0.75}));
+    t.assert_true("time confidence", segment.at("confidence") == 0.5);
+
+    for (const std::vector<float> & scores : std::vector<std::vector<float>>{{0.1f, 0.2f}, {NAN, 0.2f, 0.4f}, {0.1f, 0.2f, 1.1f}}) {
+        bool rejected = false;
+        try {
+            ctx.format_answer(event, {scores});
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        t.assert_true("bad localization result", rejected);
+    }
+    for (const auto & question : {box, event}) {
+        bool rejected = false;
+        try {
+            std::vector<server_decision_question> questions = {question};
+            ctx.prepare_media(json::object(), questions, {}, nullptr, mtmd_helper_init_opt_default());
+        } catch (const std::invalid_argument &) {
+            rejected = true;
+        }
+        t.assert_true("missing media", rejected);
+    }
+}
+
 // server_decision_context::parse_state: "images" and "audio" are aliases of "files"
 //
 
@@ -1906,6 +1969,7 @@ int main(int argc, char ** argv) {
     t.test("decision_escape",                 test_decision_escape);
     t.test("rerank_template",                 test_rerank_template);
     t.test("decision_class_scores",           test_decision_class_scores);
+    t.test("decision_localization",           test_decision_localization);
     t.test("decision_ocr_jev_validation",     test_decision_ocr_jev_validation);
     t.test("decision_media_fields",           test_decision_media_fields);
     t.test("decision_d1_number_range",        test_decision_d1_number_range);

@@ -19,6 +19,8 @@ enum server_decision_question_type {
     SERVER_DECISION_QUESTION_NUMBER, // lfm3-d1: an estimate on a grid of values
     SERVER_DECISION_QUESTION_BOX,    // lfm3-d1: where something is in the picture
     SERVER_DECISION_QUESTION_BOXES,  // lfm3-d1: every instance of something in the picture
+    SERVER_DECISION_QUESTION_BBOX,
+    SERVER_DECISION_QUESTION_TEMPORAL,
 };
 
 struct server_decision_option {
@@ -31,6 +33,7 @@ struct server_decision_question {
     server_decision_question_type type;
     json instructions;
     std::vector<server_decision_option> options; // in the order of the model outputs
+    double video_duration = 0.0;
 
     // lfm3-d1
     bool   multiple = false;   // choice: each option is its own yes or no
@@ -39,6 +42,10 @@ struct server_decision_question {
     size_t n_values = 0;       // number: the size of the grid
     json   unit     = nullptr; // number: null or text
     size_t n_blocks = 0;       // boxes: the most instances read
+
+    bool is_box() const {
+        return type == SERVER_DECISION_QUESTION_BOX || type == SERVER_DECISION_QUESTION_BBOX;
+    }
 };
 
 // lfm3-d1: the request options of d1 api.py
@@ -95,6 +102,7 @@ struct server_decision_context {
             case COMMON_DECISION_TYPE_LFM2_D1_OMNI:
             case COMMON_DECISION_TYPE_H2O_LIGHTNING:
             case COMMON_DECISION_TYPE_MINICPM_OCR_JEV:
+            case COMMON_DECISION_TYPE_SENSENOVA_DECISION:
             case COMMON_DECISION_TYPE_LFM3_D1:
             case COMMON_DECISION_TYPE_LFM3_D1_OMNI:
             case COMMON_DECISION_TYPE_CLEF_OMNI:
@@ -125,6 +133,14 @@ struct server_decision_context {
     // an image can be an audio clip if the model supports it
     json parse_state(const json & body, std::vector<raw_buffer> & files) const;
 
+    // Decode media shared by independent questions once per request.
+    std::vector<server_tokens> prepare_media(
+            const json & body,
+            std::vector<server_decision_question> & questions,
+            const std::vector<raw_buffer> & files,
+            mtmd_context * mctx,
+            const mtmd_helper_init_opt & init_opt) const;
+
     // number of prompts that are evaluated to answer this question, each one shows the options in a different order
     size_t n_variants(const server_decision_question & question) const;
 
@@ -138,7 +154,8 @@ struct server_decision_context {
             const std::vector<raw_buffer> & files,
             mtmd_context * mctx,
             const mtmd_helper_init_opt & init_opt,
-            server_task & task) const;
+            server_task & task,
+            const std::vector<server_tokens> & prepared_media = {}) const;
 
     // set the prompt of all the questions, the result has the scores of all their options, in order
     // mctx is only used if there are files
@@ -183,6 +200,9 @@ private:
     bool   choice_sorted   = false; // choice options are in the order of their keys
     bool   strict_payload  = false; // state, instructions and descriptions must be text, an object or an array
     bool   canonical_legend = false; // non-string score descriptions are returned as canonical JSON text
+    bool   has_bbox = false;
+    bool   has_temporal = false;
+    size_t max_images = 0;
 
     // OPENJEV, LEV, NIMBLE, PPLX_DECIDER, VLLM_D3, H2O_LIGHTNING
     std::vector<llama_token> labels;
