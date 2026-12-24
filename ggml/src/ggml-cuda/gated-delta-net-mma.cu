@@ -476,9 +476,12 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
     GGML_UNUSED_VARS(info);
     return gdn_path::ar;
 #else
+    // On Hopper, keep the recurrent math for short inputs and use MMA for long prefills that fit in one wave.
+    const bool hopper = info.cc == GGML_CUDA_CC_HOPPER && a.n_tokens >= 2048 && a.H * a.n_seqs * 4 <= info.nsm;
+
     // Enable only architectures benchmarked for this schedule. MMA support alone does not imply a speedup.
     if (!ampere_mma_available(info.cc) ||
-        (info.cc != GGML_CUDA_CC_AMPERE_GA10X && info.cc != GGML_CUDA_CC_ADA_LOVELACE &&
+        (info.cc != GGML_CUDA_CC_AMPERE_GA10X && info.cc != GGML_CUDA_CC_ADA_LOVELACE && !hopper &&
          info.cc != GGML_CUDA_CC_BLACKWELL && info.cc != GGML_CUDA_CC_GB10)) {
         return gdn_path::ar;
     }

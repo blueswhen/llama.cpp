@@ -3386,6 +3386,12 @@ bool ggml_prec_set_src(
                 ggml_set_op_params_i32(a, 2 + idx, prec_i32);
             }
             break;
+        case GGML_OP_GATED_DELTA_NET:
+            if (idx != 5) {
+                return false;
+            }
+            ggml_set_op_params_i32(a, 3, (int32_t) prec);
+            break;
         default:
             return false;
     };
@@ -3418,6 +3424,8 @@ enum ggml_prec ggml_prec_get_src(
                 return GGML_PREC_UNDEFINED;
             }
             return (enum ggml_prec) ggml_get_op_params_i32(a, 2 + idx);
+        case GGML_OP_GATED_DELTA_NET:
+            return idx == 5 ? (enum ggml_prec) ggml_get_op_params_i32(a, 3) : GGML_PREC_UNDEFINED;
         default:
             return GGML_PREC_UNDEFINED;
     };

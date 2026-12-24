@@ -428,7 +428,8 @@ static ggml_cuda_gdn_mma_args<T> ggml_cuda_gdn_mma_args_from_tensor(const ggml_t
         (int64_t) (beta->nb[2] / sizeof(float)),
         (int64_t) (beta->nb[3] / sizeof(float)),
         1.0f / sqrtf((float) S_v),
-        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && S_v == 128 && q->ne[0] == 128,
+        g->ne[0] == 1 && ggml_get_op_params_i32(dst, 0) < v->ne[2] && S_v == 128 && q->ne[0] == 128 &&
+            ggml_prec_get_src(dst, 5) != GGML_PREC_F32,
     };
 }
 
@@ -440,6 +441,11 @@ bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor 
     if (dst->src[6] != nullptr) {
         // replay: with the stores the kernel runs all the tokens of the ubatch
         return cache.in_dst[0] != nullptr;
+    }
+    // For this Hopper prefill shape, computing the norms once is faster than repeating them in every warp.
+    if (ggml_cuda_info().devices[device].cc == GGML_CUDA_CC_HOPPER && dst->src[0]->type == GGML_TYPE_F32 &&
+        dst->src[0]->ne[1] == 16 && v->ne[1] == 32 && v->ne[2] >= 128 && v->ne[3] == 1) {
+        return false;
     }
     const auto mma_runs = [&](auto type_tag) {
         using T = decltype(type_tag);

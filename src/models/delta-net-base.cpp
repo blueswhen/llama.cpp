@@ -34,6 +34,11 @@ std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_ne
 
     // output carries the final state. state s is 4D [S_v, S_v, H_v, n_seqs].
     ggml_tensor * result = ggml_gated_delta_net_ext(ctx0, q, k, v, g, b, s, nullptr, nullptr, nullptr, nullptr, false);
+    // Coordinate heads read pooled spans and are sensitive to rounding in the recurrent state.
+    if (ubatch.span && !cparams.causal_attn && llm_graph_pools_spans(cparams)) {
+        ggml_prec_set_src(result, GGML_PREC_F32, 5);
+    }
+
     ggml_tensor * output = ggml_view_4d(ctx0, result,
             S_v, H_v, n_tokens, n_seqs,
             ggml_row_size(result->type, S_v),

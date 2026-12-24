@@ -215,6 +215,7 @@ struct test_gated_delta_net : public test_case {
     const float   g_min;
 
     const ggml_type type_qkv; // type of q, k and v
+    bool f32_state = false;
 
     std::string vars() override {
         std::string s = VARS_TO_STR12(type, head_count, head_size, n_seq_tokens, n_seqs, v_repeat, permuted, kda, correlated, padded_v, padded_q, permuted_k);
@@ -223,6 +224,9 @@ struct test_gated_delta_net : public test_case {
         }
         if (type_qkv != type) {
             s += "," + VAR_TO_STR(type_qkv);
+        }
+        if (f32_state) {
+            s += "," + VAR_TO_STR(f32_state);
         }
         return s;
     }
@@ -295,7 +299,12 @@ struct test_gated_delta_net : public test_case {
             k_permuted = ggml_permute(ctx, k_permuted, 0, 2, 1, 3);
             k = ggml_cpy(ctx, k, k_permuted);
         }
-        ggml_tensor * out   = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        ggml_tensor * out = ggml_gated_delta_net_ext(ctx, q, k, v, g, beta, state, nullptr, nullptr, nullptr, nullptr, false);
+        GGML_ASSERT(ggml_prec_get_src(out, 5) == GGML_PREC_UNDEFINED);
+        if (f32_state) {
+            GGML_ASSERT(ggml_prec_set_src(out, GGML_PREC_F32, 5));
+            GGML_ASSERT(ggml_prec_get_src(out, 5) == GGML_PREC_F32);
+        }
         return out;
     }
 
@@ -667,6 +676,10 @@ void add_eval_cases_recurrent(std::vector<std::unique_ptr<test_case>> & test_cas
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  513, 1, 3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128,  513, 2, 2, true));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 2048, 1, 2));
+    test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 2049, 1, 2, true));
+    auto f32_state = std::make_unique<test_gated_delta_net>(GGML_TYPE_F32, 16, 128, 2048, 1, 2);
+    f32_state->f32_state = true;
+    test_cases.emplace_back(std::move(f32_state));
     // Keep the WebGPU dispatch below 65535 workgroups (32 per token for this shape).
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 2047, 2, 3));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 4, 128, 4097, 1, 2));
