@@ -1965,7 +1965,8 @@ static void set_input_attn_mask_impl(const args_set_input_attn_mask & args, T * 
 
                 p0 = cells.pos_get(j);
 
-                if (!alibi) {
+                // Without causal or sliding-window masking, the copied row needs no updates.
+                if (!alibi && (causal || swa)) {
                     if (!prev) {
                         // record all cells for which: p0 >= seq_pos_min[seq_id] - n_swa - 32
                         if (p0 + (int32_t) (n_swa + 32) >= seq_pos_min[seq_id]) {

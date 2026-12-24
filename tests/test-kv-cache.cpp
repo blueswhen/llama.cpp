@@ -172,6 +172,34 @@ int main() {
         GGML_ASSERT(add(0, 0, 8) == 0);
         GGML_ASSERT(add(1, 0, 4) == 8);
 
+        // Interleaved queries share mask rows only within a sequence and only for non-causal attention.
+        {
+            llama_seq_id seq[] = { 0, 1 };
+            llama_seq_id * ids[] = { &seq[0], &seq[1], &seq[0], &seq[1] };
+            llama_pos pos[] = { 0, 0, 5, 2 };
+            llama_ubatch ubatch = {};
+            ubatch.n_tokens = 4;
+            ubatch.n_pos    = 1;
+            ubatch.seq_id   = ids;
+            ubatch.pos      = pos;
+
+            ggml_context_ptr ctx(ggml_init({ ggml_tensor_overhead(), nullptr, true }));
+            llm_attn_mask mask;
+            mask.raw = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 32, 4);
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+            for (bool causal : { false, true }) {
+                kv.set_input_attn_mask(mask, &ubatch, causal);
+                const float * data = (const float *) mask.raw->data;
+                for (int i = 0; i < 4; ++i) {
+                    const int start = *ids[i] == 0 ? 0 : 8;
+                    const int end   = causal ? start + pos[i] + 1 : (*ids[i] == 0 ? 8 : 12);
+                    for (int j = 0; j < 32; ++j) {
+                        GGML_ASSERT(data[i*32 + j] == (j >= start && j < end ? 0.0f : -INFINITY));
+                    }
+                }
+            }
+        }
+
         // the tail of sequence 0, the other sequence keeps its cells
         GGML_ASSERT(kv.seq_rm(0, 5, -1));
         GGML_ASSERT(kv.seq_pos_min(0) == 0 && kv.seq_pos_max(0) == 4);
