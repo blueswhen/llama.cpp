@@ -156,6 +156,18 @@ float parse_rational(const char * s) {
     return 0.0f;
 }
 
+// Keep the expression below FFmpeg's parser depth limit even for long videos.
+static std::string select_frames(const std::vector<int32_t> & indices, size_t begin, size_t end) {
+    if (end == begin + 1) {
+        return "eq(n\\," + std::to_string(indices[begin]) + ")";
+    }
+    if (indices[end - 1] - indices[begin] == (int32_t) (end - begin - 1)) {
+        return "between(n\\," + std::to_string(indices[begin]) + "\\," + std::to_string(indices[end - 1]) + ")";
+    }
+    const size_t mid = begin + (end - begin) / 2;
+    return "(" + select_frames(indices, begin, mid) + "+" + select_frames(indices, mid, end) + ")";
+}
+
 struct ffmpeg_video {
     std::string path;
     std::vector<uint8_t> input_buf; // non-empty when opened from a buffer
@@ -174,20 +186,30 @@ struct ffmpeg_video {
     subprocess_handle sp;
 
     bool has_fps_mode = true;
+    const mtmd_helper_video_seq * source_frames = nullptr; // the sequence owns this decoder
+    bool selected = false;
 
     bool is_buf_input() const {
         return !input_buf.empty();
     }
 
-    bool probe(mtmd_helper_video_stream_info & info) {
+    bool probe(mtmd_helper_video_stream_info & info, const mtmd_ffmpeg_options & opt) {
+        auto * timestamps = opt.source_frames ? &opt.source_frames->timestamps : nullptr;
         // cache: makes stdin seekable; without it ffprobe reports width/height 0
         // for mp4 files whose moov atom sits at the end
         const char * input_arg = is_buf_input() ? "cache:pipe:0" : path.c_str();
+        std::string entries = "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time:stream_side_data=rotation";
+        if (timestamps || opt.duration) {
+            entries += ":format=duration";
+        }
+        if (timestamps) {
+            entries += ":frame=best_effort_timestamp_time";
+        }
         std::vector<const char *> cmd = {
             ffprobe_bin.c_str(),
             "-v", "quiet",
             "-show_program_version",
-            "-show_entries", "stream=width,height,sample_aspect_ratio,r_frame_rate,nb_frames,duration,start_time:stream_side_data=rotation",
+            "-show_entries", entries.c_str(),
             "-select_streams", "v:0",
             "-of", "default=noprint_wrappers=1",
         };
@@ -215,6 +237,7 @@ struct ffmpeg_video {
             probe_sp.start_feeder(input_buf);
         }
 
+        double origin = 0.0;
         int sar_num  = 1;
         int sar_den  = 1;
         int rotation = 0;
@@ -230,7 +253,17 @@ struct ffmpeg_video {
             char * nl = (char *)strchr(val, '\n');
             if (nl) *nl = '\0';
 
-            if (strcmp(key, "width") == 0) {
+            if (timestamps && strcmp(key, "best_effort_timestamp_time") == 0) {
+                char * end;
+                const double t = strtod(val, &end);
+                if (timestamps->empty()) {
+                    origin = t;
+                }
+                if (end == val || !std::isfinite(t) || (!timestamps->empty() && t - origin <= timestamps->back())) {
+                    return false;
+                }
+                timestamps->push_back(t - origin);
+            } else if (strcmp(key, "width") == 0) {
                 info.width = (uint32_t)atoi(val);
             } else if (strcmp(key, "height") == 0) {
                 info.height = (uint32_t)atoi(val);
@@ -238,8 +271,13 @@ struct ffmpeg_video {
                 info.fps = parse_rational(val);
             } else if (strcmp(key, "nb_frames") == 0 && strcmp(val, "N/A") != 0) {
                 info.n_frames = atoi(val);
-            } else if (strcmp(key, "duration") == 0 && strcmp(val, "N/A") != 0) {
-                info.duration = (float)atof(val);
+            } else if (strcmp(key, "duration") == 0 && info.duration <= 0 && strcmp(val, "N/A") != 0) {
+                // ffprobe prints the stream before the container. Prefer the video stream duration.
+                const double duration = atof(val);
+                info.duration = (float) duration;
+                if (opt.duration) {
+                    *opt.duration = duration;
+                }
             } else if (strcmp(key, "start_time") == 0 && strcmp(val, "N/A") != 0) {
                 video_start_s = atof(val);
             } else if (strcmp(key, "sample_aspect_ratio") == 0) {
@@ -255,15 +293,23 @@ struct ffmpeg_video {
 
         probe_sp.stop();
 
+        if (timestamps) {
+            if (timestamps->empty() || !(info.duration > 0) || timestamps->back() > info.duration) {
+                return false;
+            }
+            info.n_frames = (int32_t) timestamps->size();
+            info.fps = info.n_frames / info.duration;
+        }
+
         // ffmpeg gives frames of the encoded size; the displayed size also has the pixel aspect ratio applied
         src_width  = info.width;
         src_height = info.height;
         const double sar = sar_den > 0 ? (double) sar_num / sar_den : 1.0;
-        if (sar >= 0.1 && sar <= 10.0) { // the value is from the file, ignore it if it is not plausible
+        if (!source_frames && sar >= 0.1 && sar <= 10.0) { // the value is from the file, ignore it if it is not plausible
             info.width = (uint32_t) std::nearbyint(info.width * sar);
         }
         // ffmpeg rotates the frames by default
-        if (rotation % 180 == 90 || rotation % 180 == -90) {
+        if (!source_frames && (rotation % 180 == 90 || rotation % 180 == -90)) {
             std::swap(src_width, src_height);
             std::swap(info.width, info.height);
         }
@@ -313,10 +359,18 @@ struct ffmpeg_video {
             cmd.push_back("-read_ahead_limit");
             cmd.push_back("-1");
         }
+        if (source_frames) {
+            cmd.push_back("-noautorotate");
+        }
         cmd.push_back("-i");
         // cache:pipe:0 wraps stdin with a seekable in-memory cache, letting ffmpeg seek
         // backwards for container headers (e.g. MP4 moov atom at end of file)
         cmd.push_back(is_buf_input() ? "cache:pipe:0" : path.c_str());
+        if (source_frames) {
+            // Decode the same stream that ffprobe used for the timestamps.
+            cmd.push_back("-map");
+            cmd.push_back("0:v:0");
+        }
 
         const bool scale = width != src_width || height != src_height;
         char vf[160] = "";
@@ -326,15 +380,41 @@ struct ffmpeg_video {
             } else {
                 snprintf(vf, sizeof(vf), "fps=%.6f", fps);
             }
+        } else if (scale && source_frames) {
+            // SenseNova-Decision resizes in the source pixel format before conversion to RGB.
+            snprintf(vf, sizeof(vf), "scale=%u:%u:flags=bicubic", width, height);
         } else if (scale) {
             // B=0 C=0.5 bicubic on RGB is closest to Pillow
             snprintf(vf, sizeof(vf),
                     "format=rgb24,scale=%u:%u:flags=bicubic+accurate_rnd+full_chroma_int:param0=0:param1=0.5",
                     width, height);
         }
+        std::string filters;
+        if (source_frames && !source_frames->frame_indices.empty() &&
+                source_frames->frame_indices.size() < source_frames->timestamps.size()) {
+            // Drop unselected frames before scaling, RGB conversion and pipe transfer.
+            const auto & indices = source_frames->frame_indices;
+            filters = "select=" + select_frames(indices, 0, indices.size());
+            // Fall back to reading all frames if the filter could exceed the command line limit.
+#ifdef _WIN32
+            const size_t max_filter = 24000;
+#else
+            const size_t max_filter = 120000;
+#endif
+            selected = filters.size() <= max_filter;
+            if (!selected) {
+                filters.clear();
+            }
+        }
         if (vf[0]) {
+            if (!filters.empty()) {
+                filters += ",";
+            }
+            filters += vf;
+        }
+        if (!filters.empty()) {
             cmd.push_back("-vf");
-            cmd.push_back(vf);
+            cmd.push_back(filters.c_str());
         }
         if (fps <= 0.0f) {
             // the frames are picked by index: the decoded ones, without the frames a constant frame rate would duplicate or drop
@@ -401,7 +481,9 @@ struct ffmpeg_video {
 void * ffmpeg_open(void * user_data, const char * path, const unsigned char * buf, size_t len,
                    mtmd_helper_video_stream_info * info) {
     auto v = std::make_unique<ffmpeg_video>();
-    const char * bin_dir = static_cast<const char *>(user_data);
+    const auto & opt = *static_cast<const mtmd_ffmpeg_options *>(user_data);
+    v->source_frames = opt.source_frames;
+    const char * bin_dir = opt.bin_dir;
     v->ffmpeg_bin  = resolve_bin(bin_dir, "ffmpeg");
     v->ffprobe_bin = resolve_bin(bin_dir, "ffprobe");
     if (buf && len > 0) {
@@ -409,7 +491,7 @@ void * ffmpeg_open(void * user_data, const char * path, const unsigned char * bu
     } else if (path) {
         v->path = path;
     }
-    if (!v->probe(*info)) {
+    if (!v->probe(*info, opt)) {
         LOG_ERR("%s: ffprobe failed for '%s' (is ffprobe in PATH?)\n", __func__, v->is_buf_input() ? "<buffer>" : v->path.c_str());
         return nullptr;
     }
@@ -425,6 +507,9 @@ bool ffmpeg_read_frame(void * state, unsigned char * rgb, uint32_t width, uint32
     auto * v = static_cast<ffmpeg_video *>(state);
     if (!v->sp.alive) {
         return false;
+    }
+    if (!rgb && v->selected) {
+        return true; // the select filter already skipped this frame
     }
     if (!v->pcm.empty()) {
         std::vector<float>().swap(v->pcm); // no longer needed

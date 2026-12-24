@@ -966,6 +966,17 @@ bool mtmd_image_preprocessor_qwen3vl::get_video_frame_size(int n_frames, int wid
     return true;
 }
 
+bool mtmd_image_preprocessor_sensenova_decision::get_video_frame_size(int, int width, int height, mtmd_image_size & out) const {
+    const int stride = hparams.patch_size * hparams.n_merge;
+    const int max_pixels = 131072;
+    const double scale = std::min(1.0, std::sqrt(max_pixels / ((double) width * height)));
+    const int max_tokens = max_pixels / (stride * stride);
+    const int nx = std::clamp((int) (width  * scale / stride), 1, max_tokens);
+    const int ny = std::clamp((int) (height * scale / stride), 1, max_tokens / nx);
+    out = {nx * stride, ny * stride};
+    return true;
+}
+
 mtmd_image_preproc_out mtmd_image_preprocessor_qwen3vl::preprocess_video_frame(const mtmd_image_u8 & img) const {
     const int f = hparams.patch_size * hparams.n_merge;
     const auto size = img.get_size();

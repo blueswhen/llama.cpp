@@ -71,7 +71,14 @@ inline mtmd_helper_logger g_logger;
 
 struct mtmd_helper_video_decoder;
 
-// only with MTMD_VIDEO; the user_data of open() is ffmpeg_bin_dir
+// only with MTMD_VIDEO, passed to open() as user_data
+struct mtmd_helper_video_seq;
+struct mtmd_ffmpeg_options {
+    const char * bin_dir;
+    mtmd_helper_video_seq * source_frames;
+    double * duration;
+};
+
 const mtmd_helper_video_decoder * mtmd_helper_video_decoder_ffmpeg();
 
 //

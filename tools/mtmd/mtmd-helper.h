@@ -427,6 +427,10 @@ MTMD_API int32_t mtmd_helper_gen_audio_flush(mtmd_helper_gen_audio * ctx);
 
 namespace mtmd_helper {
 
+// Request precise stream or container duration for prompts with fractional seconds.
+MTMD_API int32_t get_media_meta(const unsigned char * buf, size_t len, mtmd_helper_init_opt opt,
+                               mtmd_helper_media_meta * out, double * duration);
+
 //
 // C++ wrappers
 //
@@ -551,6 +555,7 @@ struct mtmd_helper_video_seq {
     int32_t     out_width     = 0;
     int32_t     out_height    = 0;
 
+    std::vector<double> timestamps; // source presentation times relative to the first frame, if available
     std::vector<int32_t> frame_indices;
     size_t      next_index = 0;
     int32_t     src_frame  = 0;

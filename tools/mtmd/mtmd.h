@@ -65,6 +65,7 @@ enum mtmd_video_template {
     MTMD_VIDEO_TEMPLATE_LFM3_OMNI,    // same as LFM3, then the soundtrack of each group, as an audio bitmap after its frames
     MTMD_VIDEO_TEMPLATE_QWEN3VL,      // "<X.X seconds>" before every group of 2 frames, no markers around the whole video
     MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER, // "<|vid_start|>Time: X.Xs<pair><|vid_frame_separator|>...<|vid_end|>" (first-frame ts, float32 linspace trunc)
+    MTMD_VIDEO_TEMPLATE_SENSENOVA,    // Qwen3-VL pairs sampled at the nearest source timestamps
 };
 
 // opaque types
@@ -659,6 +660,10 @@ MTMD_API struct mtmd_memory_usage mtmd_get_memory_usage(
 #ifdef __cplusplus
 
 namespace mtmd {
+
+// Use the probed duration when frame rate alone cannot identify a sampling tier.
+MTMD_API mtmd_video_config get_video_config(const mtmd_context * ctx, int32_t src_width, int32_t src_height,
+                                            int32_t src_n_frames, float src_fps, double duration);
 
 struct mtmd_context_deleter {
     void operator()(mtmd_context * val) { mtmd_free(val); }

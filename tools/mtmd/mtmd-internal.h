@@ -25,7 +25,7 @@ struct mtmd_image_preprocessor;
 // mtmd_get_video_config() for a given template, without a context
 mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_image_preprocessor * preproc,
                                          int32_t src_width, int32_t src_height,
-                                         int32_t src_n_frames, float src_fps);
+                                         int32_t src_n_frames, float src_fps, double duration = 0.0);
 
 // MiniCPM-V 4.7 canvas chunk with no pixels, for decoder-position tests.
 // n_col * n_row == 0 means overview only.

@@ -656,6 +656,46 @@ MAKE_TEST(test_video_frame_indices_muse_glimmer) {
     }
 }
 
+MAKE_TEST(test_video_sequence_sensenova) {
+    mtmd_hparams hparams;
+    hparams.patch_size = 16;
+    hparams.n_merge = 2;
+    const mtmd_image_preprocessor_sensenova_decision preproc(hparams);
+    const auto config = [&](int frames) {
+        return mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_SENSENOVA, &preproc, 1920, 1080, frames, 30.0f);
+    };
+    const auto vfr_config = [&](double duration) {
+        return mtmd_video_config_init(MTMD_VIDEO_TEMPLATE_SENSENOVA, &preproc, 1920, 1080, 3595, 3595.0f / 180.0f, duration);
+    };
+    t.assert_equal("VFR at tier boundary", 64, vfr_config(180.0).n_frames);
+    t.assert_equal("VFR past tier boundary", 128, vfr_config(180.000001).n_frames);
+    t.assert_equal("first duration tier", 64, config(5400).n_frames);
+    t.assert_equal("second duration tier", 128, config(5401).n_frames);
+    t.assert_equal("frame width", 480, config(5400).frame_width);
+    t.assert_equal("frame height", 256, config(5400).frame_height);
+
+    const mtmd_helper_video_stream_info src = {64, 64, 2.0f, 6, 3.0f, 0, 0};
+    test_video_source video(src.n_frames);
+    video.timestamps = {0.0, 0.1, 0.2, 1.0, 2.0, 2.8};
+    video.configure({MTMD_VIDEO_TEMPLATE_SENSENOVA, 0.0f, 4, 64, 64}, src, 0.0f);
+    video.src_alive = true;
+    t.assert_equal("variable frame times", std::string("<0.5 seconds>[0][3]<2.4 seconds>[4][5]"), video_sequence_to_str(t, video));
+
+    test_video_source all(src.n_frames);
+    all.timestamps = video.timestamps;
+    all.configure(config(src.n_frames), src, 0.0f);
+    all.src_alive = true;
+    t.assert_equal("all frames fit", std::string("<0.1 seconds>[0][1]<0.6 seconds>[2][3]<2.4 seconds>[4][5]"), video_sequence_to_str(t, all));
+
+    test_video_source truncated(0);
+    truncated.timestamps = video.timestamps;
+    truncated.configure(config(6), src, 0.0f);
+    truncated.src_alive = true;
+    mtmd_bitmap * bitmap;
+    char * text;
+    t.assert_equal("missing selected frame", -2, truncated.read_next(&bitmap, &text));
+}
+
 MAKE_TEST(test_video_sequence_qwen3vl) {
     mtmd_hparams hparams;
     hparams.patch_size = 16;

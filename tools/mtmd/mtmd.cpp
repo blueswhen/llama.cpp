@@ -902,6 +902,7 @@ struct mtmd_context {
 
     std::unique_ptr<mtmd_audio_preprocessor> audio_preproc;
     std::unique_ptr<mtmd_image_preprocessor> image_preproc;
+    mtmd_video_template qwen_video_template = MTMD_VIDEO_TEMPLATE_QWEN3VL;
 
     // batching
     int32_t batch_max_tokens;
@@ -1148,7 +1149,13 @@ struct mtmd_context {
                     // <|vision_start|> ... (image embeddings) ... <|vision_end|>
                     img_beg = "<|vision_start|>";
                     img_end = "<|vision_end|>";
-                    image_preproc = std::make_unique<mtmd_image_preprocessor_qwen3vl>(models.v.get());
+                    char type[64];
+                    if (text_model && llama_model_meta_val_str(text_model, "qwen35.decision.type", type, sizeof(type)) > 0 && strcmp(type, "sensenova-decision") == 0) {
+                        qwen_video_template = MTMD_VIDEO_TEMPLATE_SENSENOVA;
+                        image_preproc = std::make_unique<mtmd_image_preprocessor_sensenova_decision>(models.v.get());
+                    } else {
+                        image_preproc = std::make_unique<mtmd_image_preprocessor_qwen3vl>(models.v.get());
+                    }
                 } break;
             case PROJECTOR_TYPE_QWEN2VL:
             case PROJECTOR_TYPE_QWEN25VL:
@@ -5090,7 +5097,7 @@ int mtmd_get_audio_sample_rate(const mtmd_context * ctx) {
 
 mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_image_preprocessor * preproc,
                                          int32_t src_width, int32_t src_height,
-                                         int32_t src_n_frames, float src_fps) {
+                                         int32_t src_n_frames, float src_fps, double duration) {
     mtmd_video_config cfg{tmpl, 0.0f, 0, 0, 0};
     if (tmpl == MTMD_VIDEO_TEMPLATE_DEFAULT) {
         return cfg;
@@ -5114,8 +5121,21 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
         return cfg;
     }
 
-    int32_t n = (int32_t)((double) src_n_frames / src_fps * cfg.fps);
-    n = std::clamp(n, 4, tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768);
+    int32_t n;
+    if (tmpl == MTMD_VIDEO_TEMPLATE_SENSENOVA) {
+        // SenseNova-Decision samples the full clip and doubles the frame budget at each duration tier.
+        cfg.fps = 0.0f;
+        if (duration <= 0.0) {
+            duration = (double) src_n_frames / src_fps;
+        }
+        n = 64;
+        for (int seconds = 180; duration > seconds && n < 8192; seconds *= 2) {
+            n *= 2;
+        }
+    } else {
+        n = (int32_t)((double) src_n_frames / src_fps * cfg.fps);
+        n = std::clamp(n, 4, tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI ? 384 : 768);
+    }
     n = std::min(n, src_n_frames);
     cfg.n_frames = n;
 
@@ -5130,13 +5150,18 @@ mtmd_video_config mtmd_video_config_init(mtmd_video_template tmpl, const mtmd_im
 mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
                                         int32_t src_width, int32_t src_height,
                                         int32_t src_n_frames, float src_fps) {
+    return mtmd::get_video_config(ctx, src_width, src_height, src_n_frames, src_fps, 0.0);
+}
+
+mtmd_video_config mtmd::get_video_config(const mtmd_context * ctx, int32_t src_width, int32_t src_height,
+                                          int32_t src_n_frames, float src_fps, double duration) {
     mtmd_video_template tmpl = MTMD_VIDEO_TEMPLATE_DEFAULT;
     switch (ctx->ctx_v ? ctx->ctx_v->model.proj_type : PROJECTOR_TYPE_UNKNOWN) {
         case PROJECTOR_TYPE_LFM3VL:
             tmpl = ctx->video_has_soundtrack() ? MTMD_VIDEO_TEMPLATE_LFM3_OMNI : MTMD_VIDEO_TEMPLATE_LFM3;
             break;
         case PROJECTOR_TYPE_QWEN3VL:
-            tmpl = MTMD_VIDEO_TEMPLATE_QWEN3VL;
+            tmpl = ctx->qwen_video_template;
             break;
         case PROJECTOR_TYPE_MUSE_GLIMMER:
         case PROJECTOR_TYPE_MUSE_GLIMMER_1_5:
@@ -5145,7 +5170,7 @@ mtmd_video_config mtmd_get_video_config(const mtmd_context * ctx,
         default:
             break;
     }
-    return mtmd_video_config_init(tmpl, ctx->image_preproc.get(), src_width, src_height, src_n_frames, src_fps);
+    return mtmd_video_config_init(tmpl, ctx->image_preproc.get(), src_width, src_height, src_n_frames, src_fps, duration);
 }
 
 const char * mtmd_get_marker(const mtmd_context * ctx) {

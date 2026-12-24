@@ -698,7 +698,8 @@ mtmd_helper_video_seq::~mtmd_helper_video_seq() {
 
 int32_t mtmd_helper_video_seq::ts_per_n_frames() const {
     return tmpl == MTMD_VIDEO_TEMPLATE_LFM3 || tmpl == MTMD_VIDEO_TEMPLATE_LFM3_OMNI
-        || tmpl == MTMD_VIDEO_TEMPLATE_QWEN3VL || tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER ? 2 : 0;
+        || tmpl == MTMD_VIDEO_TEMPLATE_QWEN3VL || tmpl == MTMD_VIDEO_TEMPLATE_SENSENOVA
+        || tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER ? 2 : 0;
 }
 
 void mtmd_helper_video_seq::configure(const mtmd_video_config & cfg, const mtmd_helper_video_stream_info & src, float fps_target_arg) {
@@ -721,7 +722,24 @@ void mtmd_helper_video_seq::configure(const mtmd_video_config & cfg, const mtmd_
 
         const int32_t last = n > 1 && src.n_frames > 1 ? src.n_frames - 1 : 0;
         frame_indices.resize(n);
-        if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
+        if (!timestamps.empty() && (size_t) n < timestamps.size()) {
+            // Find the nearest frame at each time, breaking ties towards the earlier frame.
+            frame_indices.clear();
+            const double step = n > 1 ? timestamps.back() / (n - 1) : 0.0;
+            for (int32_t i = 0; i < n; ++i) {
+                const double t = i == n - 1 ? timestamps.back() : i * step;
+                const auto it = std::lower_bound(timestamps.begin(), timestamps.end(), t);
+                int32_t idx = (int32_t) (it - timestamps.begin());
+                if (idx > 0 && t - timestamps[idx - 1] <= timestamps[idx] - t) {
+                    --idx;
+                }
+                if (frame_indices.empty() || idx != frame_indices.back()) {
+                    frame_indices.push_back(idx);
+                }
+            }
+            target_frames = (int32_t) frame_indices.size();
+            fps_target = target_frames / duration;
+        } else if (tmpl == MTMD_VIDEO_TEMPLATE_MUSE_GLIMMER) {
             // torch.linspace(...).long() computes each half from the nearest endpoint in float32.
             const float step = n > 1 ? (float) last / (n - 1) : 0.0f;
             for (int32_t i = 0; i < n - 1; i++) {
@@ -888,7 +906,7 @@ int32_t mtmd_helper_video_seq::read_next(mtmd_bitmap ** out_bitmap, char ** out_
 
     mtmd_bitmap * frame = read_next_frame();
     if (!frame) {
-        return -1;
+        return !timestamps.empty() && next_index < frame_indices.size() ? -2 : -1;
     }
 
     const int32_t ts_per_n_frames = this->ts_per_n_frames();
@@ -918,7 +936,8 @@ int32_t mtmd_helper_video_seq::read_next(mtmd_bitmap ** out_bitmap, char ** out_
                     // stamp from the source frames; a short last group repeats its last frame
                     const size_t first = idx;
                     const size_t last  = std::min(first + ts_per_n_frames - 1, frame_indices.size() - 1);
-                    ts_s = (frame_indices[first] / src_fps + frame_indices[last] / src_fps) / 2.0;
+                    const auto time_at = [&](int32_t i) { return timestamps.empty() ? i / src_fps : timestamps[i]; };
+                    ts_s = (time_at(frame_indices[first]) + time_at(frame_indices[last])) / 2.0;
                 }
                 snprintf(ts_buf, sizeof(ts_buf), "<%.1f seconds>", ts_s);
             }
@@ -1000,7 +1019,9 @@ static const mtmd_helper_video_decoder * video_builtin_decoder() {
 
 static std::unique_ptr<mtmd_helper_video> video_open(const char * path, const unsigned char * buf, size_t len,
                                                      const mtmd_helper_video_init_params & params,
-                                                     mtmd_helper_video_stream_info & src) {
+                                                     mtmd_helper_video_stream_info & src, bool sensenova = false, double * duration = nullptr) {
+    auto ctx = std::make_unique<mtmd_helper_video>();
+    mtmd_ffmpeg_options ffmpeg_opt{params.ffmpeg_bin_dir, sensenova ? ctx.get() : nullptr, duration};
     const mtmd_helper_video_decoder * dec = params.decoder;
     void * user_data = dec ? dec->user_data : nullptr;
     if (!dec) {
@@ -1009,7 +1030,7 @@ static std::unique_ptr<mtmd_helper_video> video_open(const char * path, const un
             LOG_ERR("%s: video is not supported in this build (MTMD_VIDEO is set to OFF) and no decoder is given\n", __func__);
             return nullptr;
         }
-        user_data = const_cast<char *>(params.ffmpeg_bin_dir);
+        user_data = &ffmpeg_opt;
     }
 
     if (!dec->open || !dec->read_frame || !dec->close) {
@@ -1017,7 +1038,6 @@ static std::unique_ptr<mtmd_helper_video> video_open(const char * path, const un
         return nullptr;
     }
 
-    auto ctx = std::make_unique<mtmd_helper_video>();
     ctx->dec = *dec;
 
     src = {0, 0, 0.0f, -1, -1.0f, 0, 0};
@@ -1036,7 +1056,9 @@ static std::unique_ptr<mtmd_helper_video> video_open(const char * path, const un
 static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * path, const unsigned char * buf, size_t len,
                                       const mtmd_helper_video_init_params & params) {
     mtmd_helper_video_stream_info src;
-    auto ctx = video_open(path, buf, len, params, src);
+    const bool sensenova = mctx && mtmd_get_video_config(mctx, 0, 0, 0, 0).tmpl == MTMD_VIDEO_TEMPLATE_SENSENOVA;
+    double duration = 0.0;
+    auto ctx = video_open(path, buf, len, params, src, sensenova, sensenova ? &duration : nullptr);
     if (!ctx) {
         return nullptr;
     }
@@ -1046,7 +1068,7 @@ static mtmd_helper_video * video_init(const mtmd_context * mctx, const char * pa
         src.n_frames = (int32_t) std::nearbyint((double) src.duration * (double) src.fps);
     }
     ctx->timestamp_interval_ms = params.timestamp_interval_ms;
-    ctx->configure(mtmd_get_video_config(mctx, src.width, src.height, src.n_frames, src.fps), src, params.fps_target);
+    ctx->configure(mtmd::get_video_config(mctx, src.width, src.height, src.n_frames, src.fps, duration), src, params.fps_target);
     if (!ctx->start(src, ctx->frame_indices.empty() ? ctx->fps_target : 0.0f)) {
         return nullptr;
     }
@@ -1091,7 +1113,15 @@ static void mtmd_helper_video_set_id(mtmd_helper_video * vctx, const std::string
 }
 
 int32_t mtmd_helper_get_media_meta(const unsigned char * buf, size_t len, mtmd_helper_init_opt opt, mtmd_helper_media_meta * out) {
+    return mtmd_helper::get_media_meta(buf, len, opt, out, nullptr);
+}
+
+int32_t mtmd_helper::get_media_meta(const unsigned char * buf, size_t len, mtmd_helper_init_opt opt,
+                                   mtmd_helper_media_meta * out, double * duration) {
     *out = {MTMD_HELPER_MEDIA_TYPE_UNKNOWN, 0, 0, 0, -1.0f, -1};
+    if (duration) {
+        *duration = -1.0;
+    }
 
     if (audio_helpers::is_audio_file((const char *) buf, len)) {
         // zero channels and rate: the source format, so the length comes from the header (or an mp3 frame scan)
@@ -1102,7 +1132,11 @@ int32_t mtmd_helper_get_media_meta(const unsigned char * buf, size_t len, mtmd_h
         }
         ma_uint64 n = 0;
         if (ma_decoder_get_length_in_pcm_frames(&dec, &n) == MA_SUCCESS && dec.outputSampleRate > 0) {
-            out->duration = (float) ((double) n / dec.outputSampleRate);
+            const double seconds = (double) n / dec.outputSampleRate;
+            out->duration = (float) seconds;
+            if (duration) {
+                *duration = seconds;
+            }
         }
         out->type        = MTMD_HELPER_MEDIA_TYPE_AUDIO;
         out->sample_rate = (int32_t) dec.outputSampleRate;
@@ -1125,13 +1159,16 @@ int32_t mtmd_helper_get_media_meta(const unsigned char * buf, size_t len, mtmd_h
         params.decoder = nullptr; // see decode_still_image()
     }
     mtmd_helper_video_stream_info src;
-    if (!video_open(nullptr, buf, len, params, src)) {
+    if (!video_open(nullptr, buf, len, params, src, false, is_webp ? nullptr : duration)) {
         return 1;
     }
     out->type   = is_webp ? MTMD_HELPER_MEDIA_TYPE_IMAGE : MTMD_HELPER_MEDIA_TYPE_VIDEO;
     out->width  = src.width;
     out->height = src.height;
     if (!is_webp) {
+        if (params.decoder && duration) {
+            *duration = src.duration;
+        }
         out->duration = src.duration;
         out->n_frames = src.n_frames;
     }
