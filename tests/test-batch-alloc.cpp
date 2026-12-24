@@ -825,7 +825,9 @@ static void test_spans(testing & t) {
         t.assert_true(!bb.b.set_span(idx + 1, 1));
         t.assert_true(!bb.b.set_span(idx, -1));
         t.assert_true(!bb.b.set_span_type(0, 0));
-        t.assert_true(!bb.b.set_span_type(1, 5));
+        t.assert_true(bb.b.set_span_type(1, LLAMA_POOL_SPAN_TYPE_BBOX_COORD));
+        t.assert_true(bb.b.set_span_type(1, LLAMA_POOL_SPAN_TYPE_TIME_COORD));
+        t.assert_true(!bb.b.set_span_type(1, LLAMA_POOL_SPAN_TYPE_TIME_COORD + 1));
         t.assert_true(!bb.b.set_attn_scope(idx, -1));
     });
 }
