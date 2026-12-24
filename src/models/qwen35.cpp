@@ -1,4 +1,5 @@
 #include "models.h"
+#include "llama-ext.h"
 #include "llama-memory-recurrent.h"
 
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
@@ -62,6 +63,48 @@ void llama_model_qwen35::load_arch_tensors(llama_model_loader & ml) {
     // optional projection of the embeddings output
     cls_out   = create_tensor(tn(LLM_TENSOR_CLS_OUT, "weight"), { n_embd, hparams.n_embd_out() }, TENSOR_NOT_REQUIRED);
     cls_out_b = create_tensor(tn(LLM_TENSOR_CLS_OUT, "bias"),   { hparams.n_embd_out() },         TENSOR_NOT_REQUIRED);
+
+    std::string decision_type;
+    is_sensenova_decision = ml.get_key(LLM_KV_DECISION_TYPE, decision_type, false) && decision_type == "sensenova-decision";
+    if (is_sensenova_decision && (!cls_out || hparams.causal_attn || hparams.pooling_type != LLAMA_POOLING_TYPE_LAST)) {
+        throw std::runtime_error("SenseNova-Decision requires a classifier, non-causal attention and last-token pooling");
+    }
+
+    // mtmd loads the vision weights separately. Keep the full tensor index for GGUF tools.
+    bool embedded_mmproj = false;
+    if (ml.get_key(LLM_KV_DECISION_EMBEDDED_MMPROJ, embedded_mmproj, false) && embedded_mmproj) {
+        for (const auto & [name, weight] : ml.weights_map) {
+            if (name.compare(0, 2, "v.") == 0 || name.compare(0, 3, "mm.") == 0) {
+                ml.skip_tensor(weight.tensor);
+            }
+        }
+    }
+
+    auto load_head = [&](localization_head & head, llm_tensor norm, llm_tensor in, llm_tensor out, int slots) {
+        const auto * meta = ml.get_tensor_meta(tn(in, "weight").str().c_str());
+        if (!meta) {
+            throw std::runtime_error("missing localization projection: " + tn(in, "weight").str());
+        }
+        const int64_t width = meta->ne[1];
+        head.norm   = create_tensor(tn(norm, "weight"), { n_embd }, 0);
+        head.norm_b = create_tensor(tn(norm, "bias"),   { n_embd }, 0);
+        head.in     = create_tensor(tn(in,   "weight"), { slots * n_embd, width }, 0);
+        head.in_b   = create_tensor(tn(in,   "bias"),   { width }, 0);
+        head.out    = create_tensor(tn(out,  "weight"), { width, 1 }, 0);
+        head.out_b  = create_tensor(tn(out,  "bias"),   { 1 }, 0);
+    };
+    bool has_bbox = false;
+    bool has_time = false;
+    ml.get_key(LLM_KV_DECISION_BBOX,     has_bbox, false);
+    ml.get_key(LLM_KV_DECISION_TEMPORAL, has_time, false);
+    if (has_bbox) {
+        load_head(bbox, LLM_TENSOR_DECISION_BBOX_NORM, LLM_TENSOR_DECISION_BBOX_IN, LLM_TENSOR_DECISION_BBOX_OUT, 1);
+        load_head(bbox_quality, LLM_TENSOR_DECISION_BBOX_QUALITY_NORM, LLM_TENSOR_DECISION_BBOX_QUALITY_IN, LLM_TENSOR_DECISION_BBOX_QUALITY_OUT, 4);
+    }
+    if (has_time) {
+        load_head(time, LLM_TENSOR_DECISION_TIME_NORM, LLM_TENSOR_DECISION_TIME_IN, LLM_TENSOR_DECISION_TIME_OUT, 1);
+        load_head(time_quality, LLM_TENSOR_DECISION_TIME_QUALITY_NORM, LLM_TENSOR_DECISION_TIME_QUALITY_IN, LLM_TENSOR_DECISION_TIME_QUALITY_OUT, 2);
+    }
 
     auto load_block_trunk = [&](int il, int flags) {
         auto & layer = layers[il];
@@ -182,6 +225,10 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
     ggml_tensor * inp_pos     = build_inp_pos();
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
+    const auto & qwen = static_cast<const llama_model_qwen35 &>(model);
+    const bool decision = qwen.is_sensenova_decision && cparams.embeddings && pooling_type == LLAMA_POOLING_TYPE_LAST;
+    ggml_tensor * inp_cls = decision ? build_inp_cls() : nullptr;
+
     // MTP/NextN layers are loaded as extra decoder blocks but not executed in the main pass.
     for (int il = 0; il < n_layer; ++il) {
         res->t_layer_inp[il] = inpL;
@@ -249,6 +296,55 @@ llama_model_qwen35::graph::graph(const llm_graph_params & params) :
 
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
+
+    if (decision) {
+        const auto spans = llm_graph_pooling_spans(cparams, ubatch);
+        if (!spans.empty() && (spans[0].type == LLAMA_POOL_SPAN_TYPE_BBOX_COORD || spans[0].type == LLAMA_POOL_SPAN_TYPE_TIME_COORD)) {
+            const bool box = spans[0].type == LLAMA_POOL_SPAN_TYPE_BBOX_COORD;
+            const int slots = box ? 4 : 2;
+            const auto & coord   = box ? qwen.bbox : qwen.time;
+            const auto & quality = box ? qwen.bbox_quality : qwen.time_quality;
+            if (!coord.in || !quality.in || (int) spans.size() != slots || ubatch.n_seqs_unq != 1 ||
+                cur->ne[1] != ubatch.n_tokens) {
+                throw std::runtime_error("invalid localization spans or missing heads");
+            }
+            for (const auto & span : spans) {
+                if (span.type != spans[0].type || span.end != span.start + 1) {
+                    throw std::runtime_error("expected one marker token per coordinate");
+                }
+            }
+
+            // Read one coordinate per marker and a joint confidence from all normalized marker states.
+            auto * indices = ggml_view_1d(ctx0, inp_cls, slots, 0);
+            auto * states  = ggml_get_rows(ctx0, cur, indices);
+            auto * norm    = ggml_norm(ctx0, states, 1e-5f);
+            auto predict = [&](const localization_head & head) {
+                auto * x = ggml_add(ctx0, ggml_mul(ctx0, norm, head.norm), head.norm_b);
+                x = ggml_reshape_2d(ctx0, x, head.in->ne[0], ggml_nelements(x) / head.in->ne[0]);
+                x = ggml_silu(ctx0, ggml_add(ctx0, build_lora_mm(head.in, x), head.in_b));
+                return ggml_sigmoid(ctx0, ggml_add(ctx0, build_lora_mm(head.out, x), head.out_b));
+            };
+            auto * coords = predict(coord);
+            auto * confidence = predict(quality);
+            res->t_embd_span = ggml_concat(ctx0, coords, ggml_repeat(ctx0, confidence, coords), 0);
+            res->t_embd_pooled = res->t_embd_span;
+        } else {
+            // Only the last row of each sequence contributes to the class scores.
+            const int64_t rows = spans.empty() ? ubatch.n_seqs_unq : spans.size();
+            auto * pooled = ggml_get_rows(ctx0, cur, ggml_view_1d(ctx0, inp_cls, rows, 0));
+            pooled = build_lora_mm(model.cls_out, pooled);
+            if (model.cls_out_b) {
+                pooled = ggml_add(ctx0, pooled, model.cls_out_b);
+            }
+            res->t_embd_pooled = pooled;
+            if (!spans.empty()) {
+                res->t_embd_span = pooled;
+            }
+        }
+        cb(res->t_embd_pooled, "result_embd_pooled", -1);
+        ggml_build_forward_expand(gf, res->t_embd_pooled);
+        return;
+    }
 
     if (model.cls_out) {
         ggml_tensor * embd = build_lora_mm(model.cls_out, cur);

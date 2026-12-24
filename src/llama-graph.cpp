@@ -4819,6 +4819,10 @@ void llm_graph_context::build_pooling(
         return;
     }
 
+    if (res->t_embd_pooled != nullptr) {
+        return;
+    }
+
     ggml_tensor * inp = res->t_embd;
 
     //// find result_norm tensor for input

@@ -3073,6 +3073,20 @@ struct llama_model_qwen3next : public llama_model_base {
 
 struct llama_model_qwen35 : public llama_model_base {
     llama_model_qwen35(const struct llama_model_params & params) : llama_model_base(params) {}
+
+    struct localization_head {
+        ggml_tensor * norm   = nullptr;
+        ggml_tensor * norm_b = nullptr;
+        ggml_tensor * in     = nullptr;
+        ggml_tensor * in_b   = nullptr;
+        ggml_tensor * out    = nullptr;
+        ggml_tensor * out_b  = nullptr;
+    };
+
+    bool is_sensenova_decision = false;
+    localization_head bbox, bbox_quality;
+    localization_head time, time_quality;
+
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }

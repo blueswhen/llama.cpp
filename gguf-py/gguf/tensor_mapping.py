@@ -233,6 +233,18 @@ class TensorNameMap:
         MODEL_TENSOR.LILICORR_ANCHOR_OUT_HEAD: (
             "model.lilicorr.anchor_out_head",
         ),
+        MODEL_TENSOR.DECISION_BBOX_NORM:            ("model.bbox_head.norm",),
+        MODEL_TENSOR.DECISION_BBOX_IN:              ("model.bbox_head.in_proj",),
+        MODEL_TENSOR.DECISION_BBOX_OUT:             ("model.bbox_head.out_proj",),
+        MODEL_TENSOR.DECISION_BBOX_QUALITY_NORM:    ("model.bbox_confidence_head.norm",),
+        MODEL_TENSOR.DECISION_BBOX_QUALITY_IN:      ("model.bbox_confidence_head.in_proj",),
+        MODEL_TENSOR.DECISION_BBOX_QUALITY_OUT:     ("model.bbox_confidence_head.out_proj",),
+        MODEL_TENSOR.DECISION_TIME_NORM:            ("model.temporal_head.norm",),
+        MODEL_TENSOR.DECISION_TIME_IN:              ("model.temporal_head.in_proj",),
+        MODEL_TENSOR.DECISION_TIME_OUT:             ("model.temporal_head.out_proj",),
+        MODEL_TENSOR.DECISION_TIME_QUALITY_NORM:    ("model.temporal_confidence_head.norm",),
+        MODEL_TENSOR.DECISION_TIME_QUALITY_IN:      ("model.temporal_confidence_head.in_proj",),
+        MODEL_TENSOR.DECISION_TIME_QUALITY_OUT:     ("model.temporal_confidence_head.out_proj",),
         MODEL_TENSOR.RES_SCALE_IN: (
             "model.input_hidden_states",  # zaya1
         ),

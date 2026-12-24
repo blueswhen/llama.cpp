@@ -191,7 +191,7 @@ LLAMA_API void llama_model_set_attn_rot(struct llama_model * model, bool value);
 //   cls / last = result of the first / last span
 LLAMA_API bool llama_batch_ext_set_pool_span(struct llama_batch_ext * batch, int32_t idx, int32_t span);
 
-// role of a span, read by a decision head (clef, vllm-decision2)
+// role of a span, read by a decision head
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details
 // An option belongs to the last question before it
 enum llama_pool_span_type {
@@ -200,11 +200,13 @@ enum llama_pool_span_type {
     LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_CHOICE = 2,
     LLAMA_POOL_SPAN_TYPE_DECISION_QUESTION_SCORE  = 3,
     LLAMA_POOL_SPAN_TYPE_DECISION_OPTION          = 4, // text of an option
+    LLAMA_POOL_SPAN_TYPE_BBOX_COORD               = 5,
+    LLAMA_POOL_SPAN_TYPE_TIME_COORD               = 6,
 };
 LLAMA_API bool llama_batch_ext_set_pool_span_type(struct llama_batch_ext * batch, int32_t span, enum llama_pool_span_type type);
 
 // result of a span of the last batch, nullptr if none
-// n_embd_out pooled values, or 1 score for an option span of a decision head
+// n_embd_out pooled values, one score per decision option, or [coordinate, confidence] per localization marker
 LLAMA_API float * llama_get_embeddings_pool_span(struct llama_context * ctx, int32_t span);
 
 // max spans accepted in one ubatch: 64 when pooling, 1024 for decision heads

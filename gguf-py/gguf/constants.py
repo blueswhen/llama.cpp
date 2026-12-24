@@ -1133,6 +1133,18 @@ class MODEL_TENSOR(IntEnum):
     CLS                  = auto() # classifier
     CLS_OUT              = auto() # classifier output projection
     CLS_NORM             = auto()
+    DECISION_BBOX_NORM            = auto()
+    DECISION_BBOX_IN              = auto()
+    DECISION_BBOX_OUT             = auto()
+    DECISION_BBOX_QUALITY_NORM    = auto()
+    DECISION_BBOX_QUALITY_IN      = auto()
+    DECISION_BBOX_QUALITY_OUT     = auto()
+    DECISION_TIME_NORM            = auto()
+    DECISION_TIME_IN              = auto()
+    DECISION_TIME_OUT             = auto()
+    DECISION_TIME_QUALITY_NORM    = auto()
+    DECISION_TIME_QUALITY_IN      = auto()
+    DECISION_TIME_QUALITY_OUT     = auto()
     DECISION_HIDDEN_NORM          = auto()
     DECISION_PROJ_MEMORY          = auto()
     DECISION_PROJ_QUESTION        = auto()
@@ -2179,6 +2191,18 @@ TENSOR_NAMES: dict[MODEL_TENSOR, str] = {
     MODEL_TENSOR.CLS:                       "cls",
     MODEL_TENSOR.CLS_OUT:                   "cls.output",
     MODEL_TENSOR.CLS_NORM:                  "cls.norm",
+    MODEL_TENSOR.DECISION_BBOX_NORM:            "decision.bbox.norm",
+    MODEL_TENSOR.DECISION_BBOX_IN:              "decision.bbox.in",
+    MODEL_TENSOR.DECISION_BBOX_OUT:             "decision.bbox.out",
+    MODEL_TENSOR.DECISION_BBOX_QUALITY_NORM:    "decision.bbox_quality.norm",
+    MODEL_TENSOR.DECISION_BBOX_QUALITY_IN:      "decision.bbox_quality.in",
+    MODEL_TENSOR.DECISION_BBOX_QUALITY_OUT:     "decision.bbox_quality.out",
+    MODEL_TENSOR.DECISION_TIME_NORM:            "decision.time.norm",
+    MODEL_TENSOR.DECISION_TIME_IN:              "decision.time.in",
+    MODEL_TENSOR.DECISION_TIME_OUT:             "decision.time.out",
+    MODEL_TENSOR.DECISION_TIME_QUALITY_NORM:    "decision.time_quality.norm",
+    MODEL_TENSOR.DECISION_TIME_QUALITY_IN:      "decision.time_quality.in",
+    MODEL_TENSOR.DECISION_TIME_QUALITY_OUT:     "decision.time_quality.out",
     MODEL_TENSOR.DECISION_HIDDEN_NORM:          "decision.hidden_norm",
     MODEL_TENSOR.DECISION_PROJ_MEMORY:          "decision.proj_memory",
     MODEL_TENSOR.DECISION_PROJ_QUESTION:        "decision.proj_question",
@@ -3773,6 +3797,18 @@ MODEL_TENSORS: dict[MODEL_ARCH, list[MODEL_TENSOR]] = {
         MODEL_TENSOR.OUTPUT_NORM,
         MODEL_TENSOR.OUTPUT,
         MODEL_TENSOR.CLS_OUT,
+        MODEL_TENSOR.DECISION_BBOX_NORM,
+        MODEL_TENSOR.DECISION_BBOX_IN,
+        MODEL_TENSOR.DECISION_BBOX_OUT,
+        MODEL_TENSOR.DECISION_BBOX_QUALITY_NORM,
+        MODEL_TENSOR.DECISION_BBOX_QUALITY_IN,
+        MODEL_TENSOR.DECISION_BBOX_QUALITY_OUT,
+        MODEL_TENSOR.DECISION_TIME_NORM,
+        MODEL_TENSOR.DECISION_TIME_IN,
+        MODEL_TENSOR.DECISION_TIME_OUT,
+        MODEL_TENSOR.DECISION_TIME_QUALITY_NORM,
+        MODEL_TENSOR.DECISION_TIME_QUALITY_IN,
+        MODEL_TENSOR.DECISION_TIME_QUALITY_OUT,
         MODEL_TENSOR.ATTN_NORM,
         MODEL_TENSOR.ATTN_Q,
         MODEL_TENSOR.ATTN_Q_NORM,
@@ -7977,6 +8013,7 @@ class DecisionType:
     LFM3_D1_OMNI = "lfm3-d1-omni"  # same as lfm3-d1 on LFM3-Omni
     GRANITE_SWITCH = "granite-switch"  # same as openjev, run by the decision aLoRA of granite switch
     H2O_LIGHTNING = "h2o-lightning"  # same as openjev, labels read after an answer prefill
+    SENSENOVA_DECISION = "sensenova-decision"
     MINICPM_OCR_JEV = "openbmb-minicpm-ocr-jev"  # class scores of a value head read at the last token, one fixed task
     CLEF_OMNI = "cloudflare-clef-omni"  # same as clef on the Qwen3-Omni thinker, with audio input and no video input
     NEMOTRON_DECISION = "nvidia-nemotron-decision"  # option logits at a final mask in a bidirectional sequence
